@@ -99,7 +99,13 @@ type File struct {
 
 // TerminalSession is a serialized open-terminal session.
 type TerminalSession struct {
-	Name     string
+	Name string
+	// VTEID names the terminal the session showed, when the terminal
+	// outlives Rune: one owned by the machine hosting the workspace.
+	// Restoring attaches to it again; Snapshot is replayed into a new
+	// terminal only when the host no longer has it. Empty for a
+	// terminal that ended with Rune.
+	VTEID    vte.ID
 	Snapshot vte.Snapshot
 	Tab      bool
 	Visible  bool
@@ -169,10 +175,12 @@ type Session struct {
 
 // Store persists workspace state directly through a storageapi.Service.
 // Calls are synchronous; the caller is responsible for not invoking
-// Store from contexts that cannot tolerate I/O latency.
+// Store from contexts that cannot tolerate I/O latency, unless the
+// storage writes behind the caller (see writeasync).
 //
 // Store is not safe for concurrent use. It expects to be called from
-// a single goroutine (typically the IDE event loop).
+// a single goroutine (typically the IDE event loop), except for the
+// methods that say otherwise.
 type Store struct {
 	storage   storageapi.Service
 	terminals storageapi.Service
@@ -294,7 +302,8 @@ func (s *Store) ClearWorkspaceState(
 }
 
 // LoadWorkspaceState returns the persisted state for uri. If no state
-// is persisted yet, the zero State is returned.
+// is persisted yet, the zero State is returned. It may be called from
+// any goroutine.
 func (s *Store) LoadWorkspaceState(
 	ctx context.Context, uri workspaceapi.URI,
 ) (State, error) {
@@ -502,6 +511,7 @@ type fileDoc struct {
 
 type terminalDoc struct {
 	Name     string
+	VTEID    vte.ID
 	Snapshot vte.Snapshot
 	Tab      bool
 	Visible  bool

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -66,7 +67,9 @@ const diagnosticSettleTimeout = 2 * time.Second
 // Initialize initializes an LSP server. The incoming InitializeParams.InitializeOptions
 // json object, must have two extra properties set: `langID` and `command`, which
 // determine the language identifier and the command (absolute path of the LSP
-// executable + args) used to run the server.
+// executable + args) used to run the server. Initializing a language and root
+// whose server is running restarts it with the new params and reopens the
+// files it served.
 func (m *Manager) Initialize(ctx context.Context, params semanticapi.InitializeParams) (
 	ret semanticapi.InitializeResult, err error,
 ) {
@@ -130,12 +133,17 @@ func (m *Manager) Initialize(ctx context.Context, params semanticapi.InitializeP
 	}
 	key := serverKey{languageID: id, rootURI: params.RootURI}
 	m.mu.Lock()
-	_, ok = m.servers[key]
+	running, restart := m.servers[key]
+	delete(m.servers, key)
 	m.mu.Unlock()
-	if ok {
-		err = errors.New("language server for " +
-			"this language and root already initialized")
-		return
+	// An extension initializes a running server again to apply new
+	// options, say a different compilation database, so the old process
+	// makes way for one started from the new params, which then reopens
+	// the files the old one served.
+	var files []*file
+	if restart {
+		files = m.filesOf(key)
+		m.shutdown(ctx, running)
 	}
 
 	// delete these options so the lsp server doesn't choke on them
@@ -165,6 +173,9 @@ func (m *Manager) Initialize(ctx context.Context, params semanticapi.InitializeP
 			err = fmt.Errorf("initialize multi server: %w", err)
 		}
 		return
+	}
+	if restart {
+		m.reopen(ctx, srv, files)
 	}
 	return srv.initResult(), nil
 }
@@ -489,22 +500,30 @@ func (m *Manager) References(
 	ctx context.Context,
 	params semanticapi.ReferenceParams,
 ) ([]semanticapi.Location, error) {
+	result, _, err := m.ReferenceLocations(ctx, params)
+	return result, err
+}
+
+// ReferenceLocations returns references and reports whether the syntax fallback
+// found them on disk. Server ranges can include unsaved edits in open documents.
+func (m *Manager) ReferenceLocations(
+	ctx context.Context, params semanticapi.ReferenceParams,
+) (locations []semanticapi.Location, fromDisk bool, err error) {
 	params.WorkDoneToken = m.tokenFor(params.WorkDoneToken)
-	var result []semanticapi.Location
 	if err := m.withEnsuredOpen(ctx, params.TextDocument.URI, func(srv server) error {
-		return srv.call(ctx, "textDocument/references", params, &result)
+		return srv.call(ctx, "textDocument/references", params, &locations)
 	}); err != nil {
 		if isNoServer(err) {
 			fres, ferr := m.fallback.references(ctx, params)
 			if ferr == nil {
-				return fres, nil
+				return fres, true, nil
 			}
 			m.log.Debug("references fallback",
 				"error", ferr, "file", params.TextDocument.URI)
 		}
-		return nil, err
+		return nil, false, err
 	}
-	return result, nil
+	return locations, false, nil
 }
 
 // DocumentHighlight routes to the owning server.
@@ -571,6 +590,17 @@ func (m *Manager) CodeAction(
 	if err != nil {
 		return nil, err
 	}
+	// A server without pull diagnostics, derives its quick
+	// fixes from the diagnostics the request names, so a request that
+	// names none gets the published diagnostics overlapping its range.
+	if len(params.Context.Diagnostics) == 0 && !srv.supportsPullDiagnostics() && m.callback != nil {
+		published := m.callback.PublishedDiagnostics(params.TextDocument.URI)
+		for _, d := range published {
+			if rangesOverlap(d.Range, params.Range) {
+				params.Context.Diagnostics = append(params.Context.Diagnostics, d)
+			}
+		}
+	}
 	var result []lspCodeAction
 	err = srv.call(ctx, "textDocument/codeAction", params, &result)
 	if err != nil {
@@ -584,6 +614,16 @@ func (m *Manager) CodeAction(
 		}
 	}
 	return ret, nil
+}
+
+// rangesOverlap reports whether a and b share at least a position; a
+// diagnostic ending exactly at a collapsed cursor counts.
+func rangesOverlap(a, b semanticapi.Range) bool {
+	return !positionLess(b.End, a.Start) && !positionLess(a.End, b.Start)
+}
+
+func positionLess(a, b semanticapi.Position) bool {
+	return a.Line < b.Line || (a.Line == b.Line && a.Character < b.Character)
 }
 
 // CodeLens routes to the owning server.
@@ -1273,13 +1313,18 @@ func (m *Manager) WorkspaceSymbol(
 	return merged, errors.Join(errs...)
 }
 
-// ExecuteCommand broadcasts to all servers, returns
-// first non-empty result.
+// ExecuteCommand sends the command to the servers whose
+// executeCommandProvider advertises it and returns the first non-null
+// result. When no server advertises the command it is broadcast to all
+// servers instead, since some servers accept commands they do not list.
+// A server that is not sent the command cannot contribute an error. The
+// joined errors of the servers it was sent to are returned only when
+// none of them answered with a non-null result.
 func (m *Manager) ExecuteCommand(
 	ctx context.Context,
 	params semanticapi.ExecuteCommandParams,
 ) (string, error) {
-	servers := m.allServers()
+	servers := commandServers(m.allServers(), params.Command)
 	var errs []error
 	for _, srv := range servers {
 		p := params
@@ -1297,18 +1342,52 @@ func (m *Manager) ExecuteCommand(
 	return "", errors.Join(errs...)
 }
 
+// commandServers narrows servers to those advertising command, or
+// returns all of them when none does.
+func commandServers(servers []server, command string) []server {
+	var advertising []server
+	for _, srv := range servers {
+		if p := srv.initResult().Capabilities.ExecuteCommandProvider; p != nil &&
+			slices.Contains(p.Commands, command) {
+			advertising = append(advertising, srv)
+		}
+	}
+	if len(advertising) == 0 {
+		return servers
+	}
+	return advertising
+}
+
 // serversForID returns the running servers targeted by an escape-hatch
-// request. When id is empty, all servers are returned. Otherwise only
-// servers whose name matches id are returned (there may be more than
-// one when the same backend is rooted at several project roots).
+// request. When id is empty, all servers are returned. Otherwise id is
+// a server name or language id, optionally followed by "@<rootURI>" to
+// target the server of one project root; without a root there may be
+// several matches, one per root. A language id reaches a multi-server
+// through its primary backend, whose name depends on whether alternate
+// commands are configured.
 func (m *Manager) serversForID(id string) []server {
 	all := m.allServers()
 	if id == "" {
 		return all
 	}
+	matches := func(srv server, id string) bool {
+		return srv.name() == id || srv.config().id == id
+	}
 	var matched []server
 	for _, srv := range all {
-		if srv.name() == id {
+		if matches(srv, id) {
+			matched = append(matched, srv)
+		}
+	}
+	if len(matched) > 0 {
+		return matched
+	}
+	name, root, ok := strings.Cut(id, "@")
+	if !ok {
+		return nil
+	}
+	for _, srv := range all {
+		if matches(srv, name) && srv.key().rootURI == root {
 			matched = append(matched, srv)
 		}
 	}
@@ -1320,7 +1399,9 @@ func (m *Manager) serversForID(id string) []server {
 // literal JSON null when every server answers with null. A successful
 // call always returns a non-nil RawMessage. It is the escape hatch for
 // LSP extensions such as rust-analyzer's experimental/* and
-// rust-analyzer/* requests.
+// rust-analyzer/* requests. ServerID is a server name or language id,
+// optionally suffixed with "@<rootURI>" to reach only that root's
+// server.
 func (m *Manager) ExecuteRequest(
 	ctx context.Context,
 	params semanticapi.ExecuteRequestParams,

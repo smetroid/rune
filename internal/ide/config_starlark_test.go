@@ -39,6 +39,7 @@ import (
 	"unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/ide/idepreset"
 	"unstable.build/rune/internal/ide/idestatus"
+	"unstable.build/rune/internal/ide/syntax"
 	"unstable.build/rune/internal/llm/llmsearch"
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/workspace"
@@ -260,7 +261,7 @@ func TestStarlarkConfigLoadsFromFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(starlarkSampleConfig), 0o644))
 
 	c := &ideConfig{cfg: map[string]any{}, errors: map[string]error{}}
-	require.NoError(t, loadFileConfig(c, path))
+	require.NoError(t, loadFileConfig(c, path, ""))
 	assert.Equal(t, "info", c.cfg["log_level"])
 }
 
@@ -270,7 +271,7 @@ func TestYAMLConfigLoadsFromFileByExtension(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("log_level: info\n"), 0o644))
 
 	c := &ideConfig{cfg: map[string]any{}, errors: map[string]error{}}
-	require.NoError(t, loadFileConfig(c, path))
+	require.NoError(t, loadFileConfig(c, path, ""))
 	assert.Equal(t, "info", c.cfg["log_level"])
 }
 
@@ -376,6 +377,16 @@ func TestRuneStarFixture(t *testing.T) {
 
 			var ide ideConfig
 			initConfig(&ide, cfg, nil, sounds.Silent, term.ScheduleNextTick, "")
+			highlights := ide.syntaxConfig().CaptureNamesAttributes
+			for name, want := range map[string]term.Attributes{
+				"tag":           {Fg: term.ColorAqua},
+				"tag.attribute": {Fg: term.ColorAqua},
+				"attribute":     {Fg: term.ColorAqua},
+				"tag.delimiter": {},
+				"property":      {},
+			} {
+				assert.Equal(t, want, syntax.CaptureNameAttributes(highlights, name), name)
+			}
 			status := ide.tabStatusConfig()
 			assert.False(t, status.ContentTab.Progress)
 			ct := status.ContentTab
@@ -412,10 +423,8 @@ func TestRuneStarFixture(t *testing.T) {
 			assert.Equal(t, defaults, wsParams, "workspace tabs only retune the shine")
 			inbox, want := ide.statusInboxStyle(), idestatus.DefaultInboxStyle()
 			want.MarkerAttr = term.Attributes{Fg: ide.highlightTabAttr().Fg, Attrs: ide.highlightTabAttr().Attrs}
-			vertical := ide.windowFrameCharset().VerticalLeft
-			want.Divider.VerticalTop, want.Divider.Vertical, want.Divider.VerticalBottom = vertical, vertical, vertical
-			if !c.params["tui"].(bool) {
-				want.Divider.Top, want.Divider.Bottom = '🭽', '🭼'
+			if c.params["tui"].(bool) {
+				want.SidebarAttr = term.Attributes{Bg: term.GetColor("#262626")}
 			}
 			assert.Equal(t, want, inbox, "rune.star spells out the inbox defaults")
 			assert.Empty(t, ide.errors)
@@ -477,7 +486,7 @@ func TestRuneStarAsDefaultConfig(t *testing.T) {
 	data := readRuneStar(t)
 
 	var cfg ideConfig
-	require.NoError(t, loadConfig(&cfg, "nonExistent", nil,
+	require.NoError(t, loadConfig(&cfg, "nonExistent", "", nil,
 		DefaultConfig{
 			src:   string(data),
 			modal: true,
@@ -700,7 +709,7 @@ func TestLoadConfigStarUserOverlayPreservesEmbeddedRuneStar(t *testing.T) {
 		[]byte(`config = {"log_level": "debug"}`), 0o644))
 
 	var cfg ideConfig
-	require.NoError(t, loadConfig(&cfg, userPath, nil,
+	require.NoError(t, loadConfig(&cfg, userPath, "", nil,
 		DefaultConfig{
 			src:   string(data),
 			modal: true,
@@ -801,7 +810,7 @@ func TestHelixPresetLoads(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(path, preset, 0o644))
 	var cfg ideConfig
-	require.NoError(t, loadConfig(&cfg, path, nil,
+	require.NoError(t, loadConfig(&cfg, path, "", nil,
 		DefaultConfig{src: string(readRuneStar(t)), modal: true},
 		sounds.Silent, term.ScheduleNextTick))
 
@@ -871,7 +880,7 @@ func newTestFileWorkspace(t *testing.T, dir string) workspace.Workspace {
 func loadTestUserConfig(t *testing.T) ideConfig {
 	t.Helper()
 	var cfg ideConfig
-	require.NoError(t, loadConfig(&cfg, filepath.Join(t.TempDir(), "config.yaml"), nil,
+	require.NoError(t, loadConfig(&cfg, filepath.Join(t.TempDir(), "config.yaml"), "", nil,
 		DefaultConfig{src: string(readRuneStar(t)), modal: true},
 		sounds.Silent, term.ScheduleNextTick))
 	return cfg
@@ -1085,7 +1094,7 @@ config["editor"]["modal"]["message_bar"] = {"attr": {"fg": "white", "bg": "navy"
 			require.NoError(t, os.WriteFile(userPath, []byte(user.src), 0o644))
 		}
 		var cfg ideConfig
-		require.NoError(t, loadConfig(&cfg, userPath, nil,
+		require.NoError(t, loadConfig(&cfg, userPath, "", nil,
 			DefaultConfig{src: string(runeStar), modal: true},
 			sounds.Silent, term.ScheduleNextTick))
 		if ws.name == "" {
@@ -1142,7 +1151,7 @@ func TestVimSettingsSectionMalformed(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
 			require.NoError(t, os.WriteFile(path, []byte(tt.src), 0o644))
 			var cfg ideConfig
-			require.NoError(t, loadConfig(&cfg, path, nil,
+			require.NoError(t, loadConfig(&cfg, path, "", nil,
 				DefaultConfig{src: string(runeStar), modal: true},
 				sounds.Silent, term.ScheduleNextTick))
 			cfg.vimAttr()
@@ -1973,7 +1982,7 @@ func mustLegacyModelessConfigFromGit(t *testing.T) map[string]any {
 				"<m-\\\\>":              "searchtext",
 				"<m-enter>":             "terminalneworsplit",
 				"<s-m-enter>":           "!",
-				"gf":                    "editfileoncursor",
+				"<c-x>f":                "editfileoncursor",
 				"<m-1>":                 "workspacefocus 1",
 				"<m-2>":                 "workspacefocus 2",
 				"<m-3>":                 "workspacefocus 3",

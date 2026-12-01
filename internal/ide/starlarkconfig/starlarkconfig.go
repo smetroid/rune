@@ -25,7 +25,8 @@
 //     `config = {...}` dict. The returned map is that dict.
 //   - Overlay mode (Base != nil): `config` is predeclared with the given
 //     base map. The script may mutate it (config["x"] = y, etc.) or rebind
-//     it entirely. The returned map is the final value of `config`.
+//     it entirely. The returned map is the predeclared dict's final
+//     contents with a rebound `config`, if any, deep-merged over them.
 //
 // The helpers are intentionally low-level: callers wrap them with their own
 // domain concerns (YAML fallback, filename suffix detection, param
@@ -48,6 +49,10 @@ import (
 // ConfigGlobal is the name of the top-level dict the script reads from and
 // writes to. Anything else is ignored.
 const ConfigGlobal = "config"
+
+// IncludeBuiltin is the name of the function an overlay-mode script calls
+// to layer another config file over `config`. See Source.Include.
+const IncludeBuiltin = "include"
 
 // ErrMissingConfig is returned by Decode in base mode when the script does
 // not bind a top-level `config` dict. Callers that treat a missing binding
@@ -78,6 +83,17 @@ type Source struct {
 	// with ConfigGlobal when Base is non-nil; collisions cause
 	// Decode to return an error.
 	Builtins starlark.StringDict
+
+	// Include, when non-nil in overlay mode, predeclares the
+	// IncludeBuiltin function. include(path) calls Include with path and
+	// the current contents of the predeclared `config` dict, and replaces
+	// those contents with the map it returns, so the statements after the
+	// call read and mutate the merged tree. An error it returns ends the
+	// script with that error. A script that rebound `config` before the
+	// call still layers over the included tree in the result, as the
+	// predeclared dict is what the call changes. The builtin is not
+	// defined in base mode or when Include is nil.
+	Include func(path string, current map[string]any) (map[string]any, error)
 }
 
 // Decode parses and executes src. See Source for the two modes.
@@ -128,6 +144,14 @@ func Decode(s Source) (map[string]any, error) {
 				"predeclared base config", ConfigGlobal)
 		}
 		predeclared[ConfigGlobal] = baseVal
+		if s.Include != nil {
+			if _, taken := predeclared[IncludeBuiltin]; taken {
+				return nil, fmt.Errorf("starlark: param %q collides with "+
+					"the include builtin", IncludeBuiltin)
+			}
+			predeclared[IncludeBuiltin] = includeBuiltin(
+				baseVal.(*starlark.Dict), s.Include)
+		}
 	}
 
 	globals, err := starlark.ExecFileOptions(opts, thread, filename, s.Src, predeclared)
@@ -142,8 +166,9 @@ func Decode(s Source) (map[string]any, error) {
 	// If the script never rebinds `config`, it won't appear in globals —
 	// in overlay mode the predeclared dict still holds the latest value
 	// because dict mutations modify the object in place.
-	val, ok := globals[ConfigGlobal]
-	if !ok {
+	val, rebound := globals[ConfigGlobal]
+	ok := rebound
+	if !rebound {
 		val, ok = predeclared[ConfigGlobal]
 	}
 	if !ok {
@@ -158,7 +183,56 @@ func Decode(s Source) (map[string]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("starlark: %w", err)
 	}
-	return out, nil
+	if !rebound || s.Base == nil {
+		return out, nil
+	}
+	// Mutations and includes made through the predeclared dict before the
+	// rebind are a layer under the rebound one.
+	predeclaredOut, err := DictToMap(predeclared[ConfigGlobal].(*starlark.Dict))
+	if err != nil {
+		return nil, fmt.Errorf("starlark: %w", err)
+	}
+	deepMergeMap(predeclaredOut, out)
+	return predeclaredOut, nil
+}
+
+// includeBuiltin returns the include function bound to the predeclared
+// config dict and the loader of included files.
+func includeBuiltin(
+	configDict *starlark.Dict,
+	include func(path string, current map[string]any) (map[string]any, error),
+) *starlark.Builtin {
+	return starlark.NewBuiltin(IncludeBuiltin, func(
+		_ *starlark.Thread, b *starlark.Builtin,
+		args starlark.Tuple, kwargs []starlark.Tuple,
+	) (starlark.Value, error) {
+		var path string
+		if err := starlark.UnpackPositionalArgs(b.Name(), args, kwargs, 1, &path); err != nil {
+			return nil, err
+		}
+		current, err := DictToMap(configDict)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", b.Name(), err)
+		}
+		next, err := include(path, current)
+		if err != nil {
+			return nil, err
+		}
+		nextVal, err := FromGo(next)
+		if err != nil {
+			return nil, fmt.Errorf("%s: encode included config: %w", b.Name(), err)
+		}
+		nextDict := nextVal.(*starlark.Dict)
+		if err := configDict.Clear(); err != nil {
+			return nil, fmt.Errorf("%s: %w", b.Name(), err)
+		}
+		for _, item := range nextDict.Items() {
+			// The dict is unfrozen and keyed by strings, so SetKey
+			// cannot fail.
+			_ = configDict.SetKey(item[0], item[1])
+		}
+		return starlark.None, nil
+	})
 }
 
 // ToGo converts an arbitrary Starlark value to the closest Go equivalent
@@ -405,286 +479,6 @@ func WriteConfigFileAtomic(path string, cfg map[string]any) error {
 	return atomicSwap(tmp, cfg, tmp.Name(), path, os.Rename, os.Remove)
 }
 
-// Managed-section markers delimit the block Rune owns at the end of a
-// user's `.star` config. Everything between (and including) the markers is
-// regenerated on every extension config update; everything else — comments,
-// helper functions, and the user's own `config` mutations — is preserved.
-const (
-	ManagedBegin = "# --------------------------- MANAGED BY RUNE ---------------------------"
-	ManagedEnd   = "# -----------------------------------------------------------------------"
-)
-
-const managedConfigGlobal = "rune_config"
-
-const managedMergeDef = `def _rune_merge(dst, src):
-    for k, v in src.items():
-        if k in dst and type(dst[k]) == "dict" and type(v) == "dict":
-            _rune_merge(dst[k], v)
-        else:
-            dst[k] = v
-`
-
-const managedHeaderComment = `# Generated by Rune when extensions update configuration. Do not edit;
-# changes here are overwritten. Edit ` + "`config`" + ` above to override values.`
-
-// ParseManagedConfig extracts the rune_config map from src's managed
-// section. It returns (nil, false, nil) when no managed section is present.
-func ParseManagedConfig(src []byte) (map[string]any, bool, error) {
-	body, ok := managedSectionBody(src)
-	if !ok {
-		return nil, false, nil
-	}
-	literal, ok := extractManagedLiteral(body)
-	if !ok {
-		return nil, false, nil
-	}
-	cfg, err := Decode(Source{
-		Src:      []byte(ConfigGlobal + " = " + literal + "\n"),
-		Filename: "rune_config.star",
-	})
-	if err != nil {
-		return nil, false, fmt.Errorf("decode managed config: %w", err)
-	}
-	return cfg, true, nil
-}
-
-// extractManagedLiteral returns the `{...}` literal text bound to
-// rune_config inside a managed-section body.
-func extractManagedLiteral(body string) (string, bool) {
-	prefix := managedConfigGlobal + " = "
-	_, rest, found := strings.Cut(body, prefix)
-	if !found {
-		return "", false
-	}
-	open := strings.IndexByte(rest, '{')
-	if open < 0 {
-		return "", false
-	}
-	depth := 0
-	for i := open; i < len(rest); i++ {
-		switch rest[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return rest[open : i+1], true
-			}
-		}
-	}
-	return "", false
-}
-
-// findManagedSection locates Rune's managed block in s and returns its
-// byte range. begin is the offset of the begin-marker line, contentStart
-// is the offset just past that line, and end is the offset of the
-// end-marker line. ok is false when no well-formed section is present.
-//
-// Markers are matched only when they occupy a whole line, and the block is
-// taken as the *last* begin-marker line paired with the *first* end-marker
-// line that follows it. Rune always appends its block at the end of the
-// file, so anchoring on the last begin marker keeps a stray marker that a
-// user happened to paste into a comment from hijacking (and silently
-// destroying) the real section.
-func findManagedSection(s string) (begin, contentStart, end int, ok bool) {
-	begin = lastLineIndex(s, ManagedBegin)
-	if begin < 0 {
-		return 0, 0, 0, false
-	}
-	contentStart = begin + len(ManagedBegin)
-	if contentStart < len(s) && s[contentStart] == '\n' {
-		contentStart++
-	}
-	rel := lineIndex(s[contentStart:], ManagedEnd)
-	if rel < 0 {
-		return 0, 0, 0, false
-	}
-	return begin, contentStart, contentStart + rel, true
-}
-
-// lineIndex returns the byte offset of the first line in s whose trimmed
-// content equals marker, or -1 if none.
-func lineIndex(s, marker string) int {
-	for off := 0; off <= len(s); {
-		nl := strings.IndexByte(s[off:], '\n')
-		var line string
-		if nl < 0 {
-			line = s[off:]
-		} else {
-			line = s[off : off+nl]
-		}
-		if strings.TrimSpace(line) == marker {
-			return off
-		}
-		if nl < 0 {
-			break
-		}
-		off += nl + 1
-	}
-	return -1
-}
-
-// lastLineIndex is lineIndex but returns the offset of the last matching
-// line.
-func lastLineIndex(s, marker string) int {
-	last := -1
-	for off := 0; off <= len(s); {
-		nl := strings.IndexByte(s[off:], '\n')
-		var line string
-		if nl < 0 {
-			line = s[off:]
-		} else {
-			line = s[off : off+nl]
-		}
-		if strings.TrimSpace(line) == marker {
-			last = off
-		}
-		if nl < 0 {
-			break
-		}
-		off += nl + 1
-	}
-	return last
-}
-
-// managedSectionBody returns the text between the managed markers
-// (exclusive). The second return is false when no section is present.
-func managedSectionBody(src []byte) (string, bool) {
-	s := string(src)
-	_, contentStart, end, ok := findManagedSection(s)
-	if !ok {
-		return "", false
-	}
-	return s[contentStart:end], true
-}
-
-// definesConfig reports whether src binds a top-level `config` variable
-// outside the managed section. It is a lightweight lexical check: a line
-// whose first non-blank token is `config` followed by `=`, `[`, or `.`.
-// Files that only carry comments or are empty return false, signalling the
-// managed block must seed `config` itself.
-func definesConfig(src []byte) bool {
-	s := string(src)
-	if begin, _, _, ok := findManagedSection(s); ok {
-		s = s[:begin]
-	}
-	for line := range strings.SplitSeq(s, "\n") {
-		trimmed := strings.TrimSpace(line)
-		rest, ok := strings.CutPrefix(trimmed, ConfigGlobal)
-		if !ok {
-			continue
-		}
-		rest = strings.TrimLeft(rest, " \t")
-		if rest == "" {
-			continue
-		}
-		switch rest[0] {
-		case '[', '.':
-			return true
-		case '=':
-			// Exclude `==` comparisons, which are not bindings.
-			if strings.HasPrefix(rest, "==") {
-				continue
-			}
-			return true
-		}
-	}
-	return false
-}
-
-// RenderManagedSection returns the complete managed block for cfg: the
-// begin marker, header comment, rune_config literal, the _rune_merge
-// definition, the merge call, and the end marker. The block ends with a
-// trailing newline.
-//
-// When seedConfig is true, the block also binds an empty `config` dict
-// before merging, so files that never define `config` themselves (empty
-// or comments-only configs) still produce a valid module.
-func RenderManagedSection(cfg map[string]any, seedConfig bool) ([]byte, error) {
-	var b strings.Builder
-	b.WriteString(ManagedBegin)
-	b.WriteByte('\n')
-	b.WriteString(managedHeaderComment)
-	b.WriteByte('\n')
-	if seedConfig {
-		b.WriteString(ConfigGlobal)
-		b.WriteString(" = {}\n")
-	}
-	b.WriteString(managedConfigGlobal)
-	b.WriteString(" = ")
-	if err := Write(&b, cfg, 0); err != nil {
-		return nil, fmt.Errorf("write managed config: %w", err)
-	}
-	b.WriteByte('\n')
-	b.WriteByte('\n')
-	b.WriteString(managedMergeDef)
-	b.WriteByte('\n')
-	b.WriteString("_rune_merge(")
-	b.WriteString(ConfigGlobal)
-	b.WriteString(", ")
-	b.WriteString(managedConfigGlobal)
-	b.WriteString(")\n")
-	b.WriteString(ManagedEnd)
-	b.WriteByte('\n')
-	return []byte(b.String()), nil
-}
-
-// UpsertManagedConfig replaces src's managed section with a freshly
-// rendered block for cfg, or appends one when none is present.
-func UpsertManagedConfig(src []byte, cfg map[string]any) ([]byte, error) {
-	block, err := RenderManagedSection(cfg, !definesConfig(src))
-	if err != nil {
-		return nil, err
-	}
-	s := string(src)
-	if begin, _, end, ok := findManagedSection(s); ok {
-		after := s[end+len(ManagedEnd):]
-		after = strings.TrimPrefix(after, "\n")
-		return []byte(s[:begin] + string(block) + after), nil
-	}
-	if len(s) > 0 && !strings.HasSuffix(s, "\n") {
-		s += "\n"
-	}
-	if len(s) > 0 {
-		s += "\n"
-	}
-	return []byte(s + string(block)), nil
-}
-
-// WriteManagedConfigFileAtomic reads path (which may be missing or empty),
-// deep-merges diff into any existing rune_config (diff wins), upserts the
-// managed section, and writes the result atomically.
-func WriteManagedConfigFileAtomic(path string, diff map[string]any) error {
-	src, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("read config: %w", err)
-	}
-
-	existing, _, err := ParseManagedConfig(src)
-	if err != nil {
-		return err
-	}
-	if existing == nil {
-		existing = map[string]any{}
-	}
-	deepMergeMap(existing, diff)
-
-	out, err := UpsertManagedConfig(src, existing)
-	if err != nil {
-		return err
-	}
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o777); err != nil {
-		return fmt.Errorf("mkdir: %w", err)
-	}
-	tmp, err := os.CreateTemp(dir, ".config-*.star")
-	if err != nil {
-		return fmt.Errorf("create temp: %w", err)
-	}
-	return atomicSwapBytes(tmp, out, tmp.Name(), path, os.Rename, os.Remove)
-}
-
 // deepMergeMap recursively merges src into dst. When both sides hold a
 // nested map under the same key, the merge recurses; otherwise the src
 // value overwrites the dst value (src wins).
@@ -698,33 +492,6 @@ func deepMergeMap(dst, src map[string]any) {
 		}
 		dst[k] = v
 	}
-}
-
-// atomicSwapBytes writes payload into w, closes it, and renames src → dest.
-// It mirrors atomicSwap but takes pre-rendered bytes rather than a config
-// map, for callers (the managed-section writer) that build their own
-// payload.
-func atomicSwapBytes(
-	w io.WriteCloser,
-	payload []byte,
-	src, dest string,
-	rename func(oldpath, newpath string) error,
-	remove func(name string) error,
-) error {
-	if _, err := w.Write(payload); err != nil {
-		_ = w.Close()
-		_ = remove(src)
-		return fmt.Errorf("write config: %w", err)
-	}
-	if err := w.Close(); err != nil {
-		_ = remove(src)
-		return fmt.Errorf("close temp: %w", err)
-	}
-	if err := rename(src, dest); err != nil {
-		_ = remove(src)
-		return fmt.Errorf("rename: %w", err)
-	}
-	return nil
 }
 
 // atomicSwap writes cfg into w, closes it, and then renames src → dest.

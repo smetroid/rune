@@ -76,16 +76,41 @@ func rgbaPixels(img term.Image) *image.RGBA {
 		return rgba
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
-	draw.Draw(dst, dst.Rect, img.Src, crop.Min, draw.Src)
+	draw.Draw(dst, dst.Rect, pixelsOf(img.Src), crop.Min, draw.Src)
 	return dst
 }
 
+// pixelSource is a picture that hands over its pixels at once, such as a
+// rendering of the GUI's shader device: image/draw reads any image it has
+// no fast path for a pixel at a time, through an interface, which costs
+// a full-screen picture tens of milliseconds a copy.
+type pixelSource interface {
+	image.Image
+	// RGBAPixels returns the pixels of the picture, with its bounds. The
+	// caller must not modify them.
+	RGBAPixels() *image.RGBA
+}
+
+// pixelsOf returns the pixels src hands over if it is a pixelSource, for
+// reading them in bulk, and src otherwise. The caller must not modify
+// them.
+func pixelsOf(src image.Image) image.Image {
+	if ps, ok := src.(pixelSource); ok {
+		return ps.RGBAPixels()
+	}
+	return src
+}
+
 // copyImage returns img with a copy of the pixels it shows, under an ID
-// of its own, for placements kept past the frame they were drawn in.
+// of its own, for placements kept past the frame they were drawn in. A
+// fill without a mask has no pixels and is returned as it is.
 func copyImage(img term.Image) term.Image {
+	if img.Src == nil {
+		return img
+	}
 	crop := cropOf(img)
 	dst := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
-	draw.Draw(dst, dst.Rect, img.Src, crop.Min, draw.Src)
+	draw.Draw(dst, dst.Rect, pixelsOf(img.Src), crop.Min, draw.Src)
 	img.Src, img.Crop, img.ID, img.Version = dst, image.Rectangle{}, term.NewImageID(), 0
 	return img
 }
@@ -184,9 +209,25 @@ func paintPictures(cells [][]term.Cell, images []term.Image) {
 }
 
 func paintPicture(cells [][]term.Cell, img term.Image, screen image.Rectangle, shows [][]bool) {
-	crop := cropOf(img)
 	covered := sampleCell.Covered(img).Intersect(screen)
-	if crop.Empty() || covered.Empty() {
+	if covered.Empty() {
+		return
+	}
+	var fill [3]float64
+	if img.Fill {
+		// The default background is the colour the cells already show.
+		if !img.FillColor.Valid() || img.FillColor == term.ColorDefault {
+			return
+		}
+		r, g, b := img.FillColor.TrueColor().RGB()
+		fill = [3]float64{float64(r), float64(g), float64(b)}
+		if img.Src == nil {
+			paintSolid(cells, img.Layer, covered, shows, fill)
+			return
+		}
+	}
+	crop := cropOf(img)
+	if crop.Empty() {
 		return
 	}
 	x0, y0, x1, y1 := rasterArea(img, crop)
@@ -198,6 +239,7 @@ func paintPicture(cells [][]term.Cell, img term.Image, screen image.Rectangle, s
 	cols := sampleCount(sampleCell.Width * scaleX)
 	rows := sampleCount(sampleCell.Height * scaleY)
 	samples := float64(cols * rows)
+	src := pixelsOf(img.Src)
 	for y := covered.Min.Y; y < covered.Max.Y; y++ {
 		row := cells[y]
 		for x := covered.Min.X; x < min(covered.Max.X, len(row)); x++ {
@@ -217,12 +259,28 @@ func paintPicture(cells [][]term.Cell, img term.Image, screen image.Rectangle, s
 						continue
 					}
 					sx := crop.Min.X + texel(px-x0, scaleX, crop.Dx(), tile)
-					pr, pg, pb, pa := premultipliedAt(img.Src, sx, sy)
+					pr, pg, pb, pa := premultipliedAt(src, sx, sy)
+					if img.Fill {
+						pr, pg, pb = uint32(fill[0])*pa/255, uint32(fill[1])*pa/255, uint32(fill[2])*pa/255
+					}
 					r, g, b, a = r+pr, g+pg, b+pb, a+pa
 				}
 			}
 			paintCell(row, x, img.Layer,
 				float64(r)/samples, float64(g)/samples, float64(b)/samples, float64(a)/samples)
+		}
+	}
+}
+
+// paintSolid paints the covered cells that shows lets through in fill,
+// an opaque colour.
+func paintSolid(cells [][]term.Cell, layer term.ImageLayer, covered image.Rectangle, shows [][]bool, fill [3]float64) {
+	for y := covered.Min.Y; y < covered.Max.Y; y++ {
+		row := cells[y]
+		for x := covered.Min.X; x < min(covered.Max.X, len(row)); x++ {
+			if shows == nil || shows[y][x] {
+				paintCell(row, x, layer, fill[0], fill[1], fill[2], 255)
+			}
 		}
 	}
 }

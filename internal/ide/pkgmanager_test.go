@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,6 +53,7 @@ import (
 	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/idepkg"
 	"unstable.build/rune/internal/ide/idepkg/idepkgtest"
+	"unstable.build/rune/internal/ide/syntax"
 	"unstable.build/rune/internal/llm/llamaserver"
 	"unstable.build/rune/internal/localstorage"
 	"unstable.build/rune/internal/text"
@@ -205,6 +207,97 @@ func TestLlamaServerPackage(t *testing.T) {
 	assert.False(t, outdated, "a configured server is the user's to keep up to date")
 
 	assert.ErrorContains(t, m.pkgmanager.Install(ctx, "nope"), "latest version of nope")
+}
+
+// countingReleases counts the release server's package lookups. The first
+// waits for release, so concurrent lookups pile up behind it.
+type countingReleases struct {
+	*idepkgtest.ReleaseManager
+	lookups atomic.Int32
+	release chan struct{}
+}
+
+func (r *countingReleases) GetPackage(ctx context.Context, pkgID string) (release.Package, error) {
+	if r.lookups.Add(1) == 1 {
+		<-r.release
+	}
+	return r.ReleaseManager.GetPackage(ctx, pkgID)
+}
+
+func TestPkgManagerSharesConcurrentLookupsOfAMissingPackage(t *testing.T) {
+	t.Parallel()
+	pkgs := idepkgtest.MakePackages(release.Package{Name: "go", Latest: "1"})
+	bundles := idepkgtest.MakeBundles([]release.Bundle{{Package: "go", Version: "1"}})
+	for _, c := range []struct {
+		name        string
+		autoInstall bool
+	}{
+		{name: "installed without asking", autoInstall: true},
+		{name: "installed through the prompt"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			rm := &countingReleases{
+				ReleaseManager: idepkgtest.NewReleaseManager(pkgs, bundles),
+				release:        make(chan struct{}),
+			}
+			rm.SetMissProgressComplete(true)
+			m := newTestWorkspaceManagerHandlerForPkgManager(t, rm, false, 0)
+			if c.autoInstall {
+				require.NoError(t, m.pkgmanager.setAutoInstall())
+			}
+			var pkgs syntax.PkgManager = m.pkgmanager.libDir
+
+			const n = 50
+			files := make([][]string, n)
+			errs := make([]error, n)
+			var found, listed sync.WaitGroup
+			found.Add(n)
+			for i := range n {
+				listed.Go(func() {
+					it, err := pkgs.LibDir(context.Background(), "go")
+					found.Done()
+					if err != nil {
+						errs[i] = err
+						return
+					}
+					defer it.Close()
+					files[i], errs[i] = iterator.ToSlice(context.Background(), it)
+				})
+			}
+			// Lookups that do not share the first pile up behind it.
+			time.Sleep(200 * time.Millisecond)
+			close(rm.release)
+			found.Wait()
+
+			if !c.autoInstall {
+				handlertest.TestHandlerSequence(t, m, 40, 15, []handlertest.SequenceTestCase{
+					{InputSequence: "Y", Expected: `┌──────────────────────────────────────┐
+│                                      │
+├──────────────────────────────────────┤
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+│          workspaceWallpaper          │
+│                                      │
+│                                      │
+│                                      │
+│                                      │
+├──────────────────────────────────────┤
+│1                                     │
+└━─────────────────────────────────────┘`},
+				})
+			}
+			listed.Wait()
+			assert.Equal(t, int32(1), rm.lookups.Load(), "one lookup on the release server")
+			for i := range n {
+				require.NoError(t, errs[i])
+				assert.NotEmpty(t, files[i])
+			}
+			require.NoError(t, m.Close())
+		})
+	}
 }
 
 func TestPkgManager_HandlePkgInstall_NotAuthenticated(t *testing.T) {
@@ -695,99 +788,96 @@ func TestSetReleaseManager(t *testing.T) {
 	require.NoError(t, m.Close())
 }
 
-func TestEditorRespellsWhatAnOlderReleaseExpandedWhenItStarts(t *testing.T) {
-	const expanded = "editor:\n  mode: modal\n" +
-		"gui:\n  env:\n    STARTPKG_HOME: <DATA>/lib/startpkg\n" +
-		"    PATH: /opt/mine/bin:<DATA>/lib/startpkg/bin:$PATH\n" +
-		"debugger:\n  startpkg:\n    command: <DATA>/lib/startpkg/dap --listen={addr}\n" +
-		"extensions:\n  startpkg:\n    path: <DATA>/lib/startpkg/ext\n" +
-		"tutorials:\n  startpkg-intro: <DATA>/lib/startpkg/intro.star\n"
-	const respelled = "editor:\n  mode: modal\n" +
-		"gui:\n  env:\n    STARTPKG_HOME: $RUNE_DATADIR/lib/startpkg\n" +
-		"    PATH: /opt/mine/bin:$RUNE_DATADIR/lib/startpkg/bin:$PATH\n" +
-		"debugger:\n  startpkg:\n    command: $RUNE_DATADIR/lib/startpkg/dap --listen={addr}\n" +
-		"extensions:\n  startpkg:\n    path: $RUNE_DATADIR/lib/startpkg/ext\n" +
-		"tutorials:\n  startpkg-intro: $RUNE_DATADIR/lib/startpkg/intro.star\n"
+func TestEditorLoadsThePackageConfigItIncludesWhenItStarts(t *testing.T) {
 	for _, launch := range launches {
 		t.Run(launch.name, func(t *testing.T) {
 			h := newRestartHost(t)
-			h.writeConfig(t, expanded)
+			userConfig := h.readConfig(t)
+			assert.Contains(t, userConfig, "- $RUNE_DATADIR/etc/startpkg.yaml",
+				"the install includes the package config")
+			etc, err := os.ReadFile(filepath.Join(h.dataDir, "etc", "startpkg.yaml"))
+			require.NoError(t, err)
+			assert.Contains(t, string(etc), "$RUNE_DATADIR/lib/$RUNE_PKG_ID/ext",
+				"the package config is written as the package ships it")
 
 			e := h.start(t, launch)
-			assert.Equal(t, respelled, h.readConfig(t))
-			merges := h.takeMerges()
-			require.Len(t, merges, 1)
-			assert.True(t, merges[0].TouchesPath("gui", "env"),
-				"the host re-applies gui.env after the merge")
+			assert.Equal(t, userConfig, h.readConfig(t), "starting changes nothing")
+			assert.Empty(t, h.takeChanges(), "starting applies no change")
 			assert.Contains(t, e.tutorialNames(), "startpkg-intro")
-			assert.Zero(t, countFloatingWindows(e.IDE, e.mu),
-				"the user already had everything the package provides: nothing to ask")
+			assert.Zero(t, countFloatingWindows(e.IDE, e.mu))
 			e.open(t)
 			e.requireExtensionStartedAt(t, h.expand("<DATA>/lib/startpkg/ext"))
 			e.stop(t)
 
 			e = h.start(t, launch)
-			assert.Equal(t, respelled, h.readConfig(t))
-			assert.Empty(t, h.takeMerges(), "the next start has nothing to respell")
+			assert.Equal(t, userConfig, h.readConfig(t))
+			assert.Empty(t, h.takeChanges())
 			assert.Zero(t, countFloatingWindows(e.IDE, e.mu))
 		})
 	}
 }
 
-func TestEditorAsksAtStartBeforeReplacingAnotherMachinesDataDir(t *testing.T) {
-	const foreign = "editor:\n  mode: modal\n" +
-		"gui:\n  env:\n    STARTPKG_HOME: /home/other/.rune/lib/startpkg\n" +
-		"    PATH: $RUNE_DATADIR/lib/startpkg/bin:$PATH\n" +
-		"debugger:\n  startpkg:\n    command: $RUNE_DATADIR/lib/startpkg/dap --listen={addr}\n" +
-		"extensions:\n  startpkg:\n    path: $RUNE_DATADIR/lib/startpkg/ext\n" +
-		"tutorials:\n  startpkg-intro: $RUNE_DATADIR/lib/startpkg/intro.star\n"
-	const allowed = "editor:\n  mode: modal\n" +
-		"gui:\n  env:\n    STARTPKG_HOME: $RUNE_DATADIR/lib/startpkg\n" +
-		"    PATH: $RUNE_DATADIR/lib/startpkg/bin:$PATH\n" +
-		"debugger:\n  startpkg:\n    command: $RUNE_DATADIR/lib/startpkg/dap --listen={addr}\n" +
-		"extensions:\n  startpkg:\n    path: $RUNE_DATADIR/lib/startpkg/ext\n" +
-		"tutorials:\n  startpkg-intro: $RUNE_DATADIR/lib/startpkg/intro.star\n"
-	for _, launch := range launches {
-		for _, answer := range []struct {
-			name  string
-			key   rune
-			after string
-		}{
-			{name: "allowed", key: 'a', after: allowed},
-			{name: "denied", key: 'd', after: foreign},
-		} {
-			t.Run(launch.name+"/"+answer.name, func(t *testing.T) {
-				h := newRestartHost(t)
-				h.writeConfig(t, foreign)
+func TestEditorReloadsWhenAnIncludedFileChanges(t *testing.T) {
+	h := newRestartHost(t)
+	e := h.start(t, launch{inWorkspace: true})
+	etc := filepath.Join(h.dataDir, "etc", "startpkg.yaml")
+	installed, err := os.ReadFile(etc)
+	require.NoError(t, err)
 
-				e := h.start(t, launch)
-				assert.Equal(t, foreign, h.readConfig(t), "nothing changes before the user answers")
-				assert.Empty(t, h.takeMerges())
-				require.Equal(t, 1, countFloatingWindows(e.IDE, e.mu), "the prompt is on the screen the user sees")
-				screen := e.screen()
-				assert.Contains(t, screen, "startpkg")
-				assert.Contains(t, screen, "STARTPKG_HOME: $RUNE_DATADIR/lib/startpkg",
-					"the prompt shows what it writes")
+	require.NoError(t, os.WriteFile(etc, append([]byte("editor:\n  tabspaces: 3\n"), installed...), 0o644))
+	var changes []ConfigChange
+	require.Eventually(t, func() bool {
+		changes = append(changes, h.takeChanges()...)
+		return len(changes) > 0
+	}, 10*time.Second, 20*time.Millisecond, "saving an included file reloads the config")
+	e.drain()
+	require.Len(t, changes, 1)
+	assert.Equal(t, "file saved", changes[0].Source)
+	assert.True(t, changes[0].TouchesPath("editor", "tabspaces"))
+	assert.Contains(t, flatScreen(e.screen()), "Config changed (file saved). None of the changes "+
+		"are in effect yet. Run workspacereload to load: editor.tabspaces.")
 
-				e.press(answer.key)
-				assert.Equal(t, answer.after, h.readConfig(t))
-				assert.Zero(t, countFloatingWindows(e.IDE, e.mu))
-				merges := h.takeMerges()
-				if answer.after == foreign {
-					assert.Empty(t, merges)
-					return
-				}
-				require.Len(t, merges, 1)
-				assert.True(t, merges[0].TouchesPath("gui", "env"))
-				e.stop(t)
+	require.NoError(t, os.WriteFile(etc, installed, 0o644))
+	require.Eventually(t, func() bool { return len(h.takeChanges()) > 0 },
+		10*time.Second, 20*time.Millisecond, "restoring the file reloads the config again")
 
-				e = h.start(t, launch)
-				assert.Equal(t, allowed, h.readConfig(t))
-				assert.Zero(t, countFloatingWindows(e.IDE, e.mu), "an approved value is not asked about again")
-				assert.Empty(t, h.takeMerges())
-			})
-		}
-	}
+	cfg, err := e.workspaceHandler.reloadConfig()
+	require.NoError(t, err)
+	state := &e.workspaceHandler.configChange
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	assert.Equal(t, state.lastApplied, cfg.cfg, "the config in effect follows the file")
+}
+
+func TestEditorAppliesNothingWhenItsConfigIsReadAgainUnchanged(t *testing.T) {
+	h := newRestartHostWithConfig(t, "browser:\n  icons:\n    default: d\n"+
+		"    terminal: t\n    directory: D\n    open_directory: O\n")
+	e := h.start(t, launch{})
+	change, _, err := e.workspaceHandler.applyConfigChange(configChangeRequest{source: "test"})
+	require.NoError(t, err)
+	assert.Nil(t, change.New, "starting leaves the config in effect as the file has it")
+}
+
+func TestEditorReloadsWhenItsWallpaperShaderChanges(t *testing.T) {
+	still, err := os.ReadFile("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	animation, err := os.ReadFile("testdata/wallpaper_animation.kage")
+	require.NoError(t, err)
+	shader := filepath.Join(t.TempDir(), "wall.kage")
+	require.NoError(t, os.WriteFile(shader, still, 0o644))
+	h := newRestartHostWithConfig(t, "workspace:\n  wallpaper_shader: "+shader+"\n")
+	e := h.start(t, launch{})
+
+	require.NoError(t, os.WriteFile(shader, animation, 0o644))
+	var changes []ConfigChange
+	require.Eventually(t, func() bool {
+		changes = append(changes, h.takeChanges()...)
+		return len(changes) > 0
+	}, 10*time.Second, 20*time.Millisecond, "saving the shader reloads it")
+	e.drain()
+	require.Len(t, changes, 1)
+	assert.Equal(t, "file saved", changes[0].Source)
+	assert.Equal(t, [][]string{{"workspace", "wallpaper_shader"}}, changes[0].ChangedPaths())
 }
 
 type launch struct {
@@ -805,8 +895,8 @@ type restartHost struct {
 	dir, dataDir, configPath string
 	rm                       *idepkgtest.ReleaseManager
 
-	mu     sync.Mutex
-	merges []idepkg.ConfigMergeEvent
+	mu      sync.Mutex
+	changes []ConfigChange
 }
 
 const startpkgConfig = "gui:\n  env:\n    STARTPKG_HOME: $RUNE_DATADIR/lib/$RUNE_PKG_ID\n" +
@@ -834,13 +924,28 @@ func newRestartHost(t *testing.T) *restartHost {
 	}))
 	require.NoError(t, os.WriteFile(h.configPath, []byte("editor:\n  mode: modal\n"), 0o644))
 
-	// Without e.mu: the merge hook takes the handler lock.
+	// Without e.mu: the change hook takes the handler lock.
 	e := h.start(t, launch{})
 	require.NoError(t, e.PackageManager().InstallPackageVersion(context.Background(),
 		"startpkg", "1", repl.NopProgressWriter()))
 	e.drain()
 	e.stop(t)
-	h.takeMerges()
+	h.takeChanges()
+	return h
+}
+
+// newRestartHostWithConfig returns a host with no packages whose user
+// config is config.
+func newRestartHostWithConfig(t *testing.T, config string) *restartHost {
+	t.Helper()
+	dir := t.TempDir()
+	h := &restartHost{
+		dir:        dir,
+		dataDir:    t.TempDir(),
+		configPath: filepath.Join(dir, "rune.yaml"),
+		rm:         idepkgtest.NewReleaseManager(idepkgtest.MakePackages(), idepkgtest.MakeBundles()),
+	}
+	h.writeConfig(t, config)
 	return h
 }
 
@@ -870,7 +975,7 @@ func (h *restartHost) start(t *testing.T, l launch) *startedEditor {
 		WithExtensionsRunner(recordingExtensionsRunner{runner: runner}),
 		WithLocker(mu),
 		WithScheduleNextTick(sched),
-		WithPackageConfigMergeHook(h.afterMerge),
+		WithConfigChangeHook(h.afterChange),
 		// Its reopen prompt would be a second floating window.
 		WithoutSessionReopen(),
 	)
@@ -910,19 +1015,19 @@ func (e *startedEditor) open(t *testing.T) {
 	e.drain()
 }
 
-func (h *restartHost) afterMerge(event idepkg.ConfigMergeEvent) (idepkg.ConfigMergeResult, error) {
+func (h *restartHost) afterChange(change ConfigChange) (ConfigChangeResult, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.merges = append(h.merges, event)
-	return idepkg.ConfigMergeResult{LivePaths: [][]string{{"gui", "env"}}}, nil
+	h.changes = append(h.changes, change)
+	return ConfigChangeResult{LivePaths: [][]string{{"gui", "env"}}}, nil
 }
 
-func (h *restartHost) takeMerges() []idepkg.ConfigMergeEvent {
+func (h *restartHost) takeChanges() []ConfigChange {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	merges := h.merges
-	h.merges = nil
-	return merges
+	changes := h.changes
+	h.changes = nil
+	return changes
 }
 
 func (h *restartHost) expand(s string) string {

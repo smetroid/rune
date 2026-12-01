@@ -66,14 +66,14 @@ type workspaceBarStyle struct {
 	hoverAttr           term.Attributes
 	// highlightChar is 0 when the bar draws no highlight character.
 	highlightChar rune
-	images        browser.PromptImages
+	images        browser.TabImages
 	highlight     tcomponent.LineGraphics
 	sounds        handler.TabSounds
 }
 
 // imageURIs returns, sorted and once each, the URI of every image the
-// frames, scroll bars, window bar, command prompt, prompt buttons, tab
-// bars, notifications and status inbox of s name.
+// frames, scroll bars, window bar, window backgrounds, command prompt,
+// prompt buttons, tab bars, notifications and status inbox of s name.
 func (s hudStyle) imageURIs() []string {
 	wm := s.browser.WindowManager
 	var uris []string
@@ -87,6 +87,12 @@ func (s hudStyle) imageURIs() []string {
 	}
 	frame(wm.FrameCharSet)
 	frame(wm.FocusFrameCharSet)
+	if wm.FloatingFrameCharSet != nil {
+		frame(*wm.FloatingFrameCharSet)
+	}
+	if wm.FocusFloatingFrameCharSet != nil {
+		frame(*wm.FocusFloatingFrameCharSet)
+	}
 	frame(s.browser.FrameUnionCharSet.FrameCharSet)
 	if s.commandPromptFrame != nil {
 		frame(*s.commandPromptFrame)
@@ -97,8 +103,22 @@ func (s hudStyle) imageURIs() []string {
 		progress.Remain, progress.End)
 	scrollBar(wm.ScrollBarCharSet)
 	scrollBar(wm.ScrollBarHoverCharSet)
+	if wm.FocusScrollBarCharSet != nil {
+		scrollBar(*wm.FocusScrollBarCharSet)
+	}
+	if wm.FocusScrollBarHoverCharSet != nil {
+		scrollBar(*wm.FocusScrollBarHoverCharSet)
+	}
+	uris = append(uris, wm.Background.Graphics.URIs()...)
+	if wm.FocusBackground != nil {
+		uris = append(uris, wm.FocusBackground.Graphics.URIs()...)
+	}
 	bar, sep := wm.WindowBarCharSet.Graphics, s.commandPromptSeparator.Graphics
 	uris = append(uris, bar.Left, bar.Horizontal, bar.Right, sep.Left, sep.Horizontal, sep.Right)
+	if wm.FocusWindowBarCharSet != nil {
+		g := wm.FocusWindowBarCharSet.Graphics
+		uris = append(uris, g.Left, g.Horizontal, g.Right)
+	}
 	buttons := func(images browser.PromptImages) {
 		for _, b := range []browser.PromptButtonImage{
 			images.Idle, images.Selected, images.Hover, images.Pressed,
@@ -107,26 +127,39 @@ func (s hudStyle) imageURIs() []string {
 		}
 	}
 	buttons(s.browser.Prompt.Images)
-	buttons(s.browser.Tabs.Images)
-	buttons(s.workspaceBar.images)
-	buttons(s.statusInbox.Images)
+	for _, tabs := range []browser.TabImages{s.browser.Tabs.Images, s.workspaceBar.images} {
+		buttons(tabs.PromptImages)
+		uris = append(uris, tabs.FocusWindow.Left, tabs.FocusWindow.Middle, tabs.FocusWindow.Right)
+	}
 	uris = append(uris, s.browser.Tabs.HighlightGraphics.URIs()...)
 	uris = append(uris, s.workspaceBar.highlight.URIs()...)
-	uris = append(uris, s.statusInbox.MarkerGraphics.URIs()...)
-	uris = append(uris, s.statusInbox.Divider.Graphics.URIs()...)
-	uris = append(uris, s.statusInbox.ProgressBarGraphics.URIs()...)
+	inboxes := []idestatus.InboxStyle{s.statusInbox}
+	if s.statusInbox.Focus != nil {
+		inboxes = append(inboxes, *s.statusInbox.Focus)
+	}
+	for _, inbox := range inboxes {
+		buttons(inbox.Images)
+		uris = append(uris, inbox.MarkerGraphics.URIs()...)
+		uris = append(uris, inbox.ProgressBarGraphics.URIs()...)
+	}
 	slices.Sort(uris)
 	uris = slices.Compact(uris)
 	return slices.DeleteFunc(uris, func(uri string) bool { return uri == "" })
 }
 
 // statusBarImages returns the images of the editor status bar layout of
-// s, in layout order.
+// s, in layout order, then those of its focus layout.
 func (s hudStyle) statusBarImages() []template.Image {
 	var ret []template.Image
-	for _, comp := range s.statusBar.Layout {
-		if comp.Type == text.StatusBarImage {
-			ret = append(ret, comp.Image)
+	layouts := [][]text.StatusBarComponent{s.statusBar.Layout}
+	if s.statusBar.Focus != nil {
+		layouts = append(layouts, s.statusBar.Focus.Layout)
+	}
+	for _, layout := range layouts {
+		for _, comp := range layout {
+			if comp.Type == text.StatusBarImage {
+				ret = append(ret, comp.Image)
+			}
 		}
 	}
 	return ret

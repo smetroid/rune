@@ -17,6 +17,7 @@
 package browser
 
 import (
+	"io"
 	"net/url"
 	"time"
 
@@ -182,7 +183,15 @@ type PromptConfig struct {
 	// release that selects it.
 	ClickedAttr    term.Attributes
 	BackgroundAttr term.Attributes
-	MinWidth       int
+	// FieldAttr styles the inputs of a prompt's text fields, and
+	// FocusFieldAttr the input of the field in focus. Their frames are
+	// those of WindowManagerConfig, the focused field's its focus frame.
+	FieldAttr      term.Attributes
+	FocusFieldAttr term.Attributes
+	// PlaceholderAttr styles the placeholder of an empty field. Left
+	// zero, it is gray.
+	PlaceholderAttr term.Attributes
+	MinWidth        int
 	// Images names the images that writers that can draw images show
 	// under the prompt's buttons, in place of their background.
 	Images PromptImages
@@ -218,19 +227,44 @@ func (i PromptImages) ButtonImages(g *tcomponent.FrameGraphics) *component.Butto
 	if i.Empty() || g == nil {
 		return nil
 	}
-	state := func(img PromptButtonImage) component.ButtonImage {
-		return component.ButtonImage{
-			Left:   g.Image(img.Left),
-			Middle: g.Image(img.Middle),
-			Right:  g.Image(img.Right),
-		}
-	}
-	return &component.ButtonImages{
-		Idle:     state(i.Idle),
-		Selected: state(i.Selected),
-		Hover:    state(i.Hover),
-		Pressed:  state(i.Pressed),
+	ret := i.images(g)
+	return &ret
+}
+
+func (i PromptImages) images(g *tcomponent.FrameGraphics) component.ButtonImages {
+	return component.ButtonImages{
+		Idle:     i.Idle.image(g),
+		Selected: i.Selected.image(g),
+		Hover:    i.Hover.image(g),
+		Pressed:  i.Pressed.image(g),
 		Outset:   i.Outset,
+	}
+}
+
+// TabImages names the images of the tabs in each state, as
+// tcomponent.TabImages draws them. Selected is for the tabs shown in a
+// window and FocusWindow for the one in the focus window, which falls
+// back to Selected's.
+type TabImages struct {
+	PromptImages
+	FocusWindow PromptButtonImage
+}
+
+// Empty reports whether i names no image, whatever its Outset.
+func (i TabImages) Empty() bool {
+	return i.PromptImages.Empty() && i.FocusWindow.Empty()
+}
+
+// Images returns the images i names, taken from g as
+// PromptImages.ButtonImages takes them. It is nil when i names no image
+// or g is nil.
+func (i TabImages) Images(g *tcomponent.FrameGraphics) *tcomponent.TabImages {
+	if i.Empty() || g == nil {
+		return nil
+	}
+	return &tcomponent.TabImages{
+		ButtonImages: i.PromptImages.images(g),
+		Highlighted:  i.FocusWindow.image(g),
 	}
 }
 
@@ -246,19 +280,58 @@ func (i PromptButtonImage) Empty() bool {
 	return i == PromptButtonImage{}
 }
 
-// Wallpaper is a tui.Component wallpaper factory.
+func (i PromptButtonImage) image(g *tcomponent.FrameGraphics) component.ButtonImage {
+	return component.ButtonImage{
+		Left:   g.Image(i.Left),
+		Middle: g.Image(i.Middle),
+		Right:  g.Image(i.Right),
+	}
+}
+
+// ComponentCloser is a tui.Component that holds resources until it is
+// closed.
+type ComponentCloser interface {
+	tui.Component
+	io.Closer
+}
+
+// NopCloser returns c with a Close that does nothing. The result is a
+// component.Floating when c is one.
+func NopCloser(c tui.Component) ComponentCloser {
+	if f, ok := c.(component.Floating); ok {
+		return nopFloatingCloser{f}
+	}
+	return nopCloser{c}
+}
+
+type nopCloser struct{ tui.Component }
+
+func (nopCloser) Close() error { return nil }
+
+type nopFloatingCloser struct{ component.Floating }
+
+func (nopFloatingCloser) Close() error { return nil }
+
+// Wallpaper is a wallpaper factory. The browser closes each component
+// NewComponent returns once its window shows something else or closes.
 // NOTE: we might want to move it to the component package
 // and call it a Factory.
 type Wallpaper struct {
+	// BackgroundAttr, when set, is drawn under the component, which keeps
+	// only its characters and foreground colours on it.
 	BackgroundAttr term.Attributes
-	NewComponent   func() tui.Component
+	NewComponent   func() ComponentCloser
+	// Focus is the wallpaper of the window holding the window manager's
+	// focus style. Nil shows this one there too. Its own Focus is
+	// ignored.
+	Focus *Wallpaper
 }
 
 // NopWallpaper is a Wallpaper of component.Nop.
 func NopWallpaper() Wallpaper {
 	return Wallpaper{
-		NewComponent: func() tui.Component {
-			return component.Nop()
+		NewComponent: func() ComponentCloser {
+			return NopCloser(component.Nop())
 		},
 	}
 }
@@ -280,7 +353,7 @@ type Config struct {
 	// TabImages names the images that writers that can draw images show
 	// under each tab, across the rows of the tab bar, in the states
 	// tcomponent.Tabs.SetGraphics tells.
-	TabImages PromptImages
+	TabImages TabImages
 	// FocusTabHighlightGraphics names the images drawn over the cells of
 	// the focus-frame highlight, below the text of the labels, also when
 	// FocusTabHighlightChar is zero.
@@ -378,7 +451,7 @@ type TabStyle struct {
 	FocusTabHighlightAttr term.Attributes
 	FocusTabHighlightChar rune
 	HoverTabAttr          term.Attributes
-	Images                PromptImages
+	Images                TabImages
 	HighlightGraphics     tcomponent.LineGraphics
 	Sounds                handler.TabSounds
 }
@@ -393,6 +466,9 @@ func (c Config) Restyled(s Style) Config {
 	c.PromptConfig.HoverAttr = s.Prompt.HoverAttr
 	c.PromptConfig.ClickedAttr = s.Prompt.ClickedAttr
 	c.PromptConfig.BackgroundAttr = s.Prompt.BackgroundAttr
+	c.PromptConfig.FieldAttr = s.Prompt.FieldAttr
+	c.PromptConfig.FocusFieldAttr = s.Prompt.FocusFieldAttr
+	c.PromptConfig.PlaceholderAttr = s.Prompt.PlaceholderAttr
 	c.PromptConfig.Images = s.Prompt.Images
 	c.Wallpaper = s.Wallpaper
 	c.FocusTabAttr = s.Tabs.FocusTabAttr

@@ -49,6 +49,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/schemeapi"
+	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
@@ -69,16 +70,17 @@ import (
 	"unstable.build/rune/internal/component/imageuri/imageuritest"
 	"unstable.build/rune/internal/component/notifications"
 	"unstable.build/rune/internal/debug"
+	"unstable.build/rune/internal/extension"
 	thandler "unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/command"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/ide/console/ideconsole"
+	"unstable.build/rune/internal/ide/hostenv"
 	"unstable.build/rune/internal/ide/idehistory"
 	"unstable.build/rune/internal/ide/idenotice"
 	"unstable.build/rune/internal/ide/plugin"
 	"unstable.build/rune/internal/term/programstatus"
 	"unstable.build/rune/internal/term/vte"
-	"unstable.build/rune/internal/term/vte/vtereservoir"
 	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/cmdenv"
 	"unstable.build/rune/internal/text/emacs"
@@ -86,6 +88,7 @@ import (
 	"unstable.build/rune/internal/text/helix"
 	"unstable.build/rune/internal/text/registerset"
 	"unstable.build/rune/internal/text/standard"
+	"unstable.build/rune/internal/text/textrpc"
 	"unstable.build/rune/internal/text/texttest"
 	"unstable.build/rune/internal/text/vi"
 	"unstable.build/rune/internal/workspace"
@@ -194,6 +197,10 @@ func (w *testLoader) LookPath(context.Context, string, string) (string, error) {
 
 func (w *testLoader) PathCaseSensitive() bool {
 	return true
+}
+
+func (w *testLoader) Peer() (workspace.Peer, bool) {
+	return nil, false
 }
 
 func (w *testLoader) Load(
@@ -420,6 +427,110 @@ func TestReadfileCommandReadsFileInOtherWorkspace(t *testing.T) {
 	_, h, ok := b.ex.handlerInFocus()
 	require.True(t, ok)
 	assert.Equal(t, "current\nforeign contents\n", term.CellsToString(h.CellView().RawCells()))
+}
+
+func TestEditFileOnCursor(t *testing.T) {
+	uri, err := workspaceapi.ParseURI("memory:///")
+	require.NoError(t, err)
+
+	cases := []struct {
+		name       string
+		line       string
+		cursorX    int
+		wantURI    string
+		wantCursor *term.Coordinates
+		wantErr    string
+	}{
+		{"relative to the file's directory wins over the root",
+			"open sibling.go\n", 5,
+			"memory:///dir/sibling.go", nil, ""},
+		{"relative to the workspace root",
+			"open root_only.go\n", 5,
+			"memory:///root_only.go", nil, ""},
+		{"absolute path",
+			"open /root_only.go\n", 5,
+			"memory:///root_only.go", nil, ""},
+		{"path:line:col moves the cursor",
+			"open dir/sibling.go:2:3\n", 5,
+			"memory:///dir/sibling.go", &term.Coordinates{X: 2, Y: 1}, ""},
+		{"path:1 moves the cursor to the first line",
+			"open dir/main.go:1\n", 5,
+			"memory:///dir/main.go", &term.Coordinates{X: 0, Y: 0}, ""},
+		{"path:1:1 moves the cursor to the first column",
+			"open dir/main.go:1:1\n", 5,
+			"memory:///dir/main.go", &term.Coordinates{X: 0, Y: 0}, ""},
+		{"a compiler message names a line and a column",
+			"dir/sibling.go:2:3: undefined: foo\n", 3,
+			"memory:///dir/sibling.go", &term.Coordinates{X: 2, Y: 1}, ""},
+		{"a grep line only names a line",
+			"dir/sibling.go:2:lorem ipsum\n", 3,
+			"memory:///dir/sibling.go", &term.Coordinates{X: 0, Y: 1}, ""},
+		{"$RUNE_DATADIR names the workspace's data directory",
+			"include $RUNE_DATADIR/etc/go.yaml:2\n", 12,
+			"memory:///data/etc/go.yaml", &term.Coordinates{X: 0, Y: 1}, ""},
+		{"a variable the workspace does not define stays literal",
+			"open $HOME/root_only.go\n", 7,
+			"", nil, `can't find file "$HOME/root_only.go"`},
+		{"missing file errors",
+			"open missing.go\n", 5,
+			"", nil, `can't find file "missing.go"`},
+		{"no token errors",
+			"\n", 0,
+			"", nil, "no file name under cursor"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme, err := workspace.NewMemoryScheme(
+				context.Background(), config.NopConfig(), uri)
+			require.NoError(t, err)
+			require.NoError(t, scheme.MkdirAll("/dir", 0o755))
+			writeTestFile(t, scheme, "/dir/main.go", tc.line)
+			writeTestFile(t, scheme, "/dir/sibling.go", "package dir\nlorem ipsum\n")
+			touchTestFile(t, scheme, "/sibling.go")
+			touchTestFile(t, scheme, "/root_only.go")
+			require.NoError(t, scheme.MkdirAll("/data/etc", 0o755))
+			writeTestFile(t, scheme, "/data/etc/go.yaml", "a: 1\nb: 2\n")
+			env := func(name string) (string, bool) {
+				return "/data", name == hostenv.DataDirVar
+			}
+
+			b := newExForTestingWithWorkspace(t,
+				workspace.NewSchemeWorkspace(uri, scheme, inlineSchedule),
+				vi.Editor(vi.WithWorkspaceCommandRegistry(
+					uri, texttest.NopWorkspaceRegistry())),
+				vte.DefaultConfig(), nopPublishEvent,
+				clipboard.NewInMemory(), text.WithCommandKey(testCommandKey),
+				text.WithCommandOverlayConfig(testCommandOverlayConfig()),
+				text.WithEnvSource(env))
+			defer b.Close()
+			b.Resize(100, 30)
+
+			mainURI, err := b.ex.workspace.URI("/dir/main.go")
+			require.NoError(t, err)
+			_, err = b.ex.editFileURI(mainURI, b.ex.invokeWindow(), false)
+			require.NoError(t, err)
+
+			_, h, ok := b.ex.handlerInFocus()
+			require.True(t, ok)
+			if tc.cursorX > 0 {
+				require.True(t, h.SetCursorAtScroll(term.Coordinates{X: tc.cursorX}))
+			}
+
+			err = b.ex.editFileOnCursor(context.Background())
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+
+			gotURI, gotH, ok := b.ex.handlerInFocus()
+			require.True(t, ok)
+			assert.Equal(t, tc.wantURI, gotURI.String())
+			if tc.wantCursor != nil {
+				assert.Equal(t, *tc.wantCursor, gotH.CursorAtScroll())
+			}
+		})
+	}
 }
 
 func TestFileExplorerOpenFile(t *testing.T) {
@@ -911,6 +1022,35 @@ func TestFileExplorerTabSwitchNoOp(t *testing.T) {
 	contentIsExplorer()
 
 	require.NotNil(t, b.fileExplorerWin, "explorer window should still be open")
+}
+
+func TestFileExplorerRenamesReachSubscribers(t *testing.T) {
+	renames := []semanticapi.FileRename{{OldURI: "file:///ws/util.lua", NewURI: "file:///ws/helpers.lua"}}
+	for _, subscribers := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("%d subscribers", subscribers), func(t *testing.T) {
+			b := newExForTesting(t, texttest.NopEditor())
+			defer b.Close()
+			recorders := make([]*fileRenameRecorder, subscribers)
+			for i := range recorders {
+				recorders[i] = &fileRenameRecorder{}
+				b.subscribeFileRenames(recorders[i])
+			}
+
+			exFileExplorerHost{ex: b.ex}.FilesRenamed(renames)
+
+			for _, r := range recorders {
+				assert.Equal(t, [][]semanticapi.FileRename{renames}, r.got)
+			}
+		})
+	}
+}
+
+type fileRenameRecorder struct {
+	got [][]semanticapi.FileRename
+}
+
+func (r *fileRenameRecorder) FilesRenamed(renames []semanticapi.FileRename) {
+	r.got = append(r.got, renames)
 }
 
 func TestTabSwitchUnaffectedByExplorerGuard(t *testing.T) {
@@ -1602,7 +1742,7 @@ func TestShowFallbackPromptInstallsFuzzySearch(t *testing.T) {
 func TestHomeFallbackPromptDoesNotInstall(t *testing.T) {
 	commands := []string{
 		"agent", "?",
-		"chateffort", "chatmaxtokens", "chatskill", "chatmodel",
+		"chateffort", "chatspeed", "chatmaxtokens", "chatskill", "chatmodel",
 		"chatclear", "chatcompact", "chatfork", "chatexport", "chatlog",
 		"searchfile", "searchtext", "searchast", "searchsemantic", "searchregex",
 	}
@@ -1658,6 +1798,174 @@ func TestShowFallbackPromptNoDoesNothing(t *testing.T) {
 	assert.True(t, handled)
 	assert.Equal(t, 0, b.comp.Browser().FloatingWindows())
 	assert.Nil(t, b.ex.companionConsole)
+}
+
+func TestDispatchAwaitsTheCommandsOfStartingExtensions(t *testing.T) {
+	agentInstalled := map[string]any{"extensions": map[string]any{
+		"rune-agent": map[string]any{"path": "rune-agent"},
+	}}
+	tests := []struct {
+		name string
+		// cfg is the config of the workspace.
+		cfg map[string]any
+		// noExtensions has the workspace run none.
+		noExtensions bool
+		// started has the extensions of the workspace started already,
+		// commandWait before their startup ends.
+		started     bool
+		commandWait time.Duration
+		dispatch    [][]string
+		// register are the commands extensions register once those of
+		// dispatch were.
+		register []string
+		wantRan  []string
+		// wantErrs are what the dispatches end with, "" for no error.
+		wantErrs []string
+		// wantPrompt is whether the user is offered to install an
+		// extension at once.
+		wantPrompt   bool
+		wantNotified string
+	}{
+		{
+			name:     "a command runs once an extension registers it",
+			dispatch: [][]string{{"extcmd", "a"}},
+			register: []string{"extcmd"},
+			wantRan:  []string{"extcmd a"},
+			wantErrs: []string{""},
+		},
+		{
+			name:     "the commands after it wait for it",
+			dispatch: [][]string{{"extcmd", "a"}, {"sink", "b"}},
+			register: []string{"extcmd"},
+			wantRan:  []string{"extcmd a", "sink b"},
+			wantErrs: []string{"", ""},
+		},
+		{
+			name:     "an alias step runs once an extension registers it",
+			dispatch: [][]string{{"ag"}},
+			register: []string{"extcmd"},
+			wantRan:  []string{"extcmd fromalias", "sink after"},
+			wantErrs: []string{""},
+		},
+		{
+			name:        "a command fails once the extensions started without registering it",
+			started:     true,
+			commandWait: 20 * time.Millisecond,
+			dispatch:    [][]string{{"extcmd"}},
+			wantErrs:    []string{"unknown command"},
+		},
+		{
+			name:         "a command fails at once without extensions",
+			noExtensions: true,
+			dispatch:     [][]string{{"extcmd"}},
+			wantErrs:     []string{"unknown command"},
+		},
+		{
+			name:       "a command of an extension that is not installed offers to install it at once",
+			dispatch:   [][]string{{"agent"}},
+			wantErrs:   []string{""},
+			wantPrompt: true,
+		},
+		{
+			name:     "a command of an installed extension runs once the extension registers it",
+			cfg:      agentInstalled,
+			dispatch: [][]string{{"agent"}},
+			register: []string{"agent"},
+			wantRan:  []string{"agent"},
+			wantErrs: []string{""},
+		},
+		{
+			name:         "a command of an installed extension that never registers it says the extension is not running",
+			cfg:          agentInstalled,
+			started:      true,
+			commandWait:  20 * time.Millisecond,
+			dispatch:     [][]string{{"agent"}},
+			wantErrs:     []string{""},
+			wantNotified: "rune-agent",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newExForAliasRun(t, map[string]text.CommandAlias{
+				"ag": {Commands: []string{"extcmd fromalias", "sink after"}},
+			})
+			defer b.Close()
+			notes := &recordingNotifications{inner: b.ex.notifications}
+			b.ex.notifications = notes
+			if !tt.noExtensions {
+				commandWait := tt.commandWait
+				if commandWait == 0 {
+					commandWait = time.Minute
+				}
+				b.ex.extensions = newExtensionStartup(nil, extension.NewLiveConfig(tt.cfg), commandWait)
+				if tt.started {
+					b.ex.extensions.end(true)
+				}
+			}
+			var ran []string
+			recorder := text.FuncCommandHandler(func(_ context.Context, cmd textapi.Command) error {
+				ran = append(ran, formatStep(cmd))
+				return nil
+			}, nil)
+			unlock := b.lock()
+			require.NoError(t, b.comp.SubscribeCommand(textapi.CommandManual{Name: "sink"}, recorder))
+			unlock()
+
+			waiters := make([]*textrpc.Waiter, len(tt.dispatch))
+			for i, d := range tt.dispatch {
+				w := &textrpc.Waiter{Ch: make(chan error, 1)}
+				unlock := b.lock()
+				err := b.ex.dispatchCommandCtx(textrpc.ContextWithWaiter(context.Background(), w), d[0], d[1:]...)
+				unlock()
+				if !w.Claimed {
+					w.Ch <- err
+				}
+				waiters[i] = w
+			}
+			assert.Equal(t, tt.wantPrompt, b.comp.Browser().FloatingWindows() == 1,
+				"whether the user is offered to install an extension at once")
+			if len(tt.register) > 0 {
+				b.flushScheduled()
+				require.Empty(t, ran, "a command ran before an extension registered it")
+				unlock := b.lock()
+				for _, name := range tt.register {
+					require.NoError(t, b.ex.editorObserver.SubscribeCommand(textapi.CommandManual{Name: name}, recorder))
+				}
+				unlock()
+			}
+
+			for i, w := range waiters {
+				require.Eventually(t, func() bool {
+					b.flushScheduled()
+					return len(w.Ch) > 0
+				}, 5*time.Second, time.Millisecond, "dispatch %v did not end", tt.dispatch[i])
+				err := <-w.Ch
+				if tt.wantErrs[i] == "" {
+					assert.NoError(t, err, "dispatch %v", tt.dispatch[i])
+				} else {
+					assert.ErrorContains(t, err, tt.wantErrs[i], "dispatch %v", tt.dispatch[i])
+				}
+			}
+			b.drainAliasRuns()
+			assert.Equal(t, tt.wantRan, ran)
+			if !tt.wantPrompt {
+				assert.Zero(t, b.comp.Browser().FloatingWindows(), "the user was offered to install an extension")
+			}
+			var notified []string
+			for _, n := range notes.snapshot() {
+				if n.level == browserapi.LevelError {
+					notified = append(notified, n.msg)
+				}
+			}
+			if tt.wantNotified == "" {
+				assert.Empty(t, notified)
+			} else {
+				require.Len(t, notified, 1)
+				assert.Contains(t, notified[0], tt.wantNotified)
+				assert.Contains(t, notified[0], "not running")
+			}
+		})
+	}
 }
 
 func TestShowFallbackPromptOverSelfClosingFloatingWindowDoesNotPanic(t *testing.T) {
@@ -2434,7 +2742,7 @@ func TestExCommandResponsive(t *testing.T) {
                     
  edit▐              
  edit               
-                    
+ editfileoncursor   
                     
                     
                     `},
@@ -3958,6 +4266,16 @@ func (t testEx) flushScheduled() {
 	t.scheduler.Flush(t.mu)
 }
 
+// runningDetachedCount is how many detached terminals quitting warns
+// of.
+func (t testEx) runningDetachedCount() int {
+	n := -1
+	t.ex.terminals.runningDetached(func(running int) { n = running })
+	t.waitAsyncVTELoads()
+	t.flushScheduled()
+	return n
+}
+
 // drainAliasRuns pumps the test scheduler until no command dispatch is
 // in flight or queued, or a bound elapses. It stands in for the host
 // event loop, which keeps ticking while a dispatch is parked.
@@ -3966,7 +4284,7 @@ func (t testEx) drainAliasRuns() {
 	for {
 		t.flushScheduled()
 		unlock := t.lock()
-		quiet := t.ex.runInFlight == nil && len(t.ex.runQueue) == 0
+		quiet := !t.ex.runInFlight && len(t.ex.runQueue) == 0
 		unlock()
 		if quiet || time.Now().After(deadline) {
 			return
@@ -4164,6 +4482,16 @@ func newExForTestingVTECapacity(
 	t *testing.T, ws workspace.Workspace, initialVTECapacity int,
 ) testEx {
 	t.Helper()
+	return newExForTestingVTEConfig(t, ws, initialVTECapacity, vte.DefaultConfig())
+}
+
+// newExForTestingVTEConfig is newExForTestingVTECapacity with the
+// terminal configuration its terminals are created with.
+func newExForTestingVTEConfig(
+	t *testing.T, ws workspace.Workspace, initialVTECapacity int,
+	emulatorCfg vte.Config,
+) testEx {
+	t.Helper()
 	e := new(ex)
 	e.syncCommandPrompt = true
 	opts := defCommandKeyBindings()
@@ -4177,7 +4505,6 @@ func newExForTestingVTECapacity(
 	uri, err := ws.URI(".")
 	require.NoError(t, err)
 
-	emulatorCfg := vte.DefaultConfig()
 	scheduler, mu := installDefaultTestScheduler(&emulatorCfg)
 	require.NoError(t, e.init(
 		func(exoeditor.Reloader, schemeapi.Terminal) (text.Editor, error) {
@@ -4285,12 +4612,203 @@ func TestExResizeDoesNotBlockOnPtyResize(t *testing.T) {
 		b := newExForTestingVTECapacity(t, ws, 1)
 		defer b.Close()
 
-		require.NotNil(t, b.reservoir)
-		b.reservoir.WaitForInitialFill()
+		require.NotNil(t, b.terminals.reservoir)
+		b.terminals.reservoir.WaitForInitialFill()
 
 		ws.armFor(80, 24)
 		assertResizeReturns(t, b)
 		assert.Equal(t, [2]int{80, 24}, ws.waitEntered(t))
+	})
+}
+
+// newMemoryShellEx builds an ex on a memory workspace holding notes.txt
+// whose terminals, created through the production spawn path, run the
+// Rune shell.
+func newMemoryShellEx(t *testing.T, capacity int, cfg vte.Config) testEx {
+	t.Helper()
+	uri, err := workspaceapi.ParseURI("memory:///")
+	require.NoError(t, err)
+	scheme, err := workspace.NewMemoryScheme(context.Background(), config.NopConfig(), uri)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = scheme.Close() })
+	touchTestFile(t, scheme, "notes.txt")
+	b := newExForTestingVTEConfig(t,
+		workspace.NewSchemeWorkspace(uri, scheme, inlineSchedule), capacity, cfg)
+	t.Cleanup(func() { _ = b.Close() })
+	return b
+}
+
+// typeShell types s into the focused terminal a key at a time, with the
+// bytes the host terminal reports for each.
+func typeShell(b testEx, s string) {
+	for _, r := range s {
+		ev := term.Event{Type: term.EventKey, Ch: r, Raw: []byte(string(r))}
+		switch r {
+		case '\n':
+			ev = term.Event{Type: term.EventKey, Key: term.KeyEnter}
+		case '\x1b':
+			ev = term.Event{Type: term.EventKey, Key: term.KeyEsc}
+		}
+		b.Handle(ev)
+	}
+}
+
+// waitShellDrawn runs what the terminal scheduled until the frame shows
+// substr, and returns the frame.
+func waitShellDrawn(t *testing.T, b testEx, width, height int, substr string) string {
+	t.Helper()
+	var frame string
+	require.Eventuallyf(t, func() bool {
+		b.flushScheduled()
+		frame = handlertest.DrawHandler(b, width, height)
+		return strings.Contains(frame, substr)
+	}, 10*time.Second, 5*time.Millisecond, "%q never drawn, last frame:\n%s", substr, frame)
+	return frame
+}
+
+func TestExRunsTheRuneShellInMemoryWorkspaces(t *testing.T) {
+	const width, height = 40, 10
+	ctx := context.Background()
+
+	openTerminal := func(t *testing.T, b testEx, open func(context.Context, ...string) error) {
+		t.Helper()
+		b.Resize(width, height)
+		require.NoError(t, open(ctx))
+		b.waitAsyncVTELoads()
+		b.flushScheduled()
+		require.True(t, terminalLive(b))
+		waitShellDrawn(t, b, width, height, "$ ▐")
+	}
+
+	t.Run("terminalnewtab lists the workspace", func(t *testing.T) {
+		b := newMemoryShellEx(t, 0, vte.DefaultConfig())
+		openTerminal(t, b, b.ex.terminalnewtab)
+		require.NoError(t, b.ex.tabrename(ctx, "shell"))
+		typeShell(b, "ls\n")
+		waitShellDrawn(t, b, width, height, "notes.txt")
+		frame := waitShellDrawn(t, b, width, height, "$ ▐")
+		assert.Equal(t, `┌━━━━━━━───────────────────────────────┐
+│$ shell                               │
+├──────────────────────────────────────┤
+│Rune's built-in in-memory shell — type│
+│ 'help' for the available commands.   │
+│memory:/// $ ls                       │
+│bin        notes.txt                  │
+│memory:/// $ ▐                        │
+│                                      │
+└──────────────────────────────────────┘`, frame)
+	})
+
+	t.Run("terminalnew lists the workspace", func(t *testing.T) {
+		b := newMemoryShellEx(t, 0, vte.DefaultConfig())
+		openTerminal(t, b, b.ex.terminalnew)
+		typeShell(b, "ls\n")
+		assert.Contains(t, waitShellDrawn(t, b, width, height, "notes.txt"), "$ ls")
+	})
+
+	t.Run("a warm reservoir terminal", func(t *testing.T) {
+		b := newMemoryShellEx(t, 1, vte.DefaultConfig())
+		require.NotNil(t, b.terminals.reservoir)
+		b.terminals.reservoir.WaitForInitialFill()
+		openTerminal(t, b, b.ex.terminalnewtab)
+		typeShell(b, "ls\n")
+		assert.Contains(t, waitShellDrawn(t, b, width, height, "notes.txt"), "$ ls")
+	})
+
+	t.Run("exit drops the tab", func(t *testing.T) {
+		b := newMemoryShellEx(t, 0, vte.DefaultConfig())
+		openTerminal(t, b, b.ex.terminalnewtab)
+		content, err := b.ex.invokeWindow().Content()
+		require.NoError(t, err)
+		uri := content.(*browser.Tab).URI()
+		typeShell(b, "exit\n")
+		require.Eventually(t, func() bool {
+			b.flushScheduled()
+			return !terminalLive(b)
+		}, 10*time.Second, 5*time.Millisecond, "the terminal outlived its shell")
+		_, open := b.comp.Browser().Tab(uri)
+		assert.False(t, open, "a shell that exited cleanly leaves no tab behind")
+	})
+
+	t.Run("modal mode", func(t *testing.T) {
+		cfg := vte.DefaultConfig()
+		cfg.Modal = true
+		b := newMemoryShellEx(t, 0, cfg)
+		openTerminal(t, b, b.ex.terminalnewtab)
+		typeShell(b, "echo bla\n")
+		waitShellDrawn(t, b, width, height, "│bla ")
+		typeShell(b, "\x1b")
+		require.Eventually(t, func() bool {
+			b.flushScheduled()
+			_, style, _ := b.Cursor()
+			return style != term.CursorStyleSteadyBar
+		}, 10*time.Second, 5*time.Millisecond,
+			"<esc> must enter vi mode once the shell rings the bell")
+		typeShell(b, "k0")
+		// vi keys at the prompt line apply once the shell rings the bell.
+		waitShellDrawn(t, b, width, height, "│▐la ")
+	})
+
+	t.Run("modal mode joins no rows", func(t *testing.T) {
+		cfg := vte.DefaultConfig()
+		cfg.Modal = true
+		b := newMemoryShellEx(t, 0, cfg)
+		openTerminal(t, b, b.ex.terminalnewtab)
+		typeShell(b, "echo one\n")
+		waitShellDrawn(t, b, width, height, "│one ")
+		typeShell(b, "echo bla")
+		waitShellDrawn(t, b, width, height, "$ echo bla▐")
+		typeShell(b, "\x1b")
+		require.Eventually(t, func() bool {
+			b.flushScheduled()
+			_, style, _ := b.Cursor()
+			return style != term.CursorStyleSteadyBar
+		}, 10*time.Second, 5*time.Millisecond)
+
+		backspace := term.Event{Type: term.EventKey, Key: term.KeyBackspace, Raw: []byte{0x7f}}
+		del := term.Event{Type: term.EventKey, Key: term.KeyDelete, Raw: []byte("\x1b[3~")}
+		typeShell(b, "gJkgJA")
+		b.Handle(del)
+		typeShell(b, "\x1b0XI")
+		b.Handle(backspace)
+		// leaving above the prompt puts the shell's cursor at the end of
+		// its line, which none of the keys changed
+		typeShell(b, "\x1bi")
+		waitShellDrawn(t, b, width, height, "$ echo bla▐")
+		typeShell(b, "X")
+		frame := waitShellDrawn(t, b, width, height, "$ echo blaX▐")
+		assert.Contains(t, frame, "│memory:/// $ echo one ")
+		assert.Contains(t, frame, "│one ")
+	})
+
+	t.Run("modal mode keeps keys typed while leaving in order", func(t *testing.T) {
+		cfg := vte.DefaultConfig()
+		cfg.Modal = true
+		b := newMemoryShellEx(t, 0, cfg)
+		openTerminal(t, b, b.ex.terminalnewtab)
+		typeShell(b, "echo bla")
+		waitShellDrawn(t, b, width, height, "$ echo bla▐")
+		typeShell(b, "\x1b")
+		require.Eventually(t, func() bool {
+			b.flushScheduled()
+			_, style, _ := b.Cursor()
+			return style != term.CursorStyleSteadyBar
+		}, 10*time.Second, 5*time.Millisecond)
+
+		// typed before the shell can answer the bell that moves its
+		// cursor where i was pressed, and modal mode entered again
+		// before it either
+		typeShell(b, "hhiX\x1biY\n")
+		frame := waitShellDrawn(t, b, width, height, "│XYbla ")
+		assert.Contains(t, frame, "$ echo XYbla ")
+	})
+
+	t.Run("console", func(t *testing.T) {
+		b := newMemoryShellEx(t, 0, vte.DefaultConfig())
+		b.Resize(width, height)
+		require.NoError(t, b.ex.consolenewtab(ctx, "ls"))
+		b.ex.companionConsole.Wait()
+		assert.Contains(t, waitShellDrawn(t, b, width, height, "notes.txt"), "ls")
 	})
 }
 
@@ -4315,7 +4833,7 @@ func TestExGraphicsTempDir(t *testing.T) {
 }
 
 func newExForTestingWithWorkspace(
-	t *testing.T, workspace workspace.Workspace,
+	t *testing.T, ws workspace.Workspace,
 	ed text.Editor,
 	emulatorCfg vte.Config,
 	publishEvent func(term.Event) bool,
@@ -4334,15 +4852,15 @@ func newExForTestingWithWorkspace(
 	notifications := newWorkspaceNotifications(svc, notificationsConfig(),
 		&workspaceManagerMock{workspace: ex})
 
-	uri, err := workspace.URI(".")
+	uri, err := ws.URI(".")
 	require.NoError(t, err)
 
 	scheduler, mu := installDefaultTestScheduler(&emulatorCfg)
-	require.NoError(t, ex.init(func(exoeditor.Reloader, schemeapi.Terminal) (text.Editor, error) { return ed, nil }, workspace, svc,
+	require.NoError(t, ex.init(func(exoeditor.Reloader, schemeapi.Terminal) (text.Editor, error) { return ed, nil }, ws, svc,
 		notifications, uri, emulatorCfg, plugin.DefaultBarConfig(),
 		publishEvent, 0, clip, nil, nil, ex.Browser(), nil, testPromptEditor(), testNameGenerator, finalOpts...))
 	ex.subscribeCommands()
-	ex.newEmulatorHandler = func(args []string) (vtereservoir.VTE, error) {
+	ex.newEmulatorHandler = func(args []string) (vte.View, error) {
 		return newTestVteWithConfig(args), nil
 	}
 	ex.newPluginHandler = func(_ int, args ...string) (pluginHandler, error) {
@@ -4353,7 +4871,7 @@ func newExForTestingWithWorkspace(
 }
 
 func newExForTestingCommandsPreview(
-	t *testing.T, workspace workspace.Workspace,
+	t *testing.T, ws workspace.Workspace,
 	ed text.Editor,
 	emulatorCfg vte.Config,
 	publishEvent func(term.Event) bool,
@@ -4373,15 +4891,15 @@ func newExForTestingCommandsPreview(
 	notifications := newWorkspaceNotifications(svc, notificationsConfig(),
 		&workspaceManagerMock{workspace: ex})
 
-	uri, err := workspace.URI(".")
+	uri, err := ws.URI(".")
 	require.NoError(t, err)
 
 	scheduler, mu := installDefaultTestScheduler(&emulatorCfg)
-	require.NoError(t, ex.init(func(exoeditor.Reloader, schemeapi.Terminal) (text.Editor, error) { return ed, nil }, workspace, svc,
+	require.NoError(t, ex.init(func(exoeditor.Reloader, schemeapi.Terminal) (text.Editor, error) { return ed, nil }, ws, svc,
 		notifications, uri, emulatorCfg, plugin.DefaultBarConfig(),
 		publishEvent, 0, clip, nil, previews, ex.Browser(), nil, testPromptEditor(), testNameGenerator, finalOpts...))
 	ex.subscribeCommands()
-	ex.newEmulatorHandler = func(args []string) (vtereservoir.VTE, error) {
+	ex.newEmulatorHandler = func(args []string) (vte.View, error) {
 		return newTestVteWithConfig(args), nil
 	}
 	ex.newPluginHandler = func(_ int, args ...string) (pluginHandler, error) {
@@ -4407,7 +4925,7 @@ func newExForTestingClipboard(
 // be booted on the same backing storage (e.g. to exercise workspace
 // layout restore flows).
 func newExForTestingWithStorage(
-	t *testing.T, workspace workspace.Workspace, svc storageapi.Service,
+	t *testing.T, ws workspace.Workspace, svc storageapi.Service,
 	ed text.Editor,
 	emulatorCfg vte.Config,
 	publishEvent func(term.Event) bool,
@@ -4424,14 +4942,14 @@ func newExForTestingWithStorage(
 	notifications := newWorkspaceNotifications(svc, notificationsConfig(),
 		&workspaceManagerMock{workspace: ex})
 
-	uri, err := workspace.URI(".")
+	uri, err := ws.URI(".")
 	require.NoError(t, err)
 
-	require.NoError(t, ex.init(func(exoeditor.Reloader, schemeapi.Terminal) (text.Editor, error) { return ed, nil }, workspace, svc,
+	require.NoError(t, ex.init(func(exoeditor.Reloader, schemeapi.Terminal) (text.Editor, error) { return ed, nil }, ws, svc,
 		notifications, uri, emulatorCfg, plugin.DefaultBarConfig(),
 		publishEvent, 0, clip, nil, nil, ex.Browser(), nil, testPromptEditor(), testNameGenerator, finalOpts...))
 	ex.subscribeCommands()
-	ex.newEmulatorHandler = func(args []string) (vtereservoir.VTE, error) {
+	ex.newEmulatorHandler = func(args []string) (vte.View, error) {
 		return newTestVteWithConfig(args), nil
 	}
 	ex.newPluginHandler = func(_ int, args ...string) (pluginHandler, error) {
@@ -4777,6 +5295,7 @@ func TestExRestyle(t *testing.T) {
 				"frame_charset": map[string]any{
 					"topleft": "╭", "graphics": map[string]any{"topleft": uri},
 				},
+				"background_attr": map[string]any{"bg": "navy"},
 			},
 			"focus_tab_highlight_char": "=",
 			"tab_images": map[string]any{"focus": map[string]any{
@@ -4831,6 +5350,21 @@ func TestExRestyle(t *testing.T) {
 
 	const width, height = 40, 10
 	b.Resize(width, height)
+	navyCells := func(c *browser.Component) int {
+		w := term.NewStringWriter(width, height)
+		c.Resize(width, height)
+		c.Draw(w)
+		require.NoError(t, w.Flush())
+		n := 0
+		for _, cell := range w.Cells() {
+			if cell.Bg == term.ColorNavy {
+				n++
+			}
+		}
+		return n
+	}
+	assert.NotZero(t, navyCells(b.ex.comp.Browser()), "the windows draw their background")
+	assert.Zero(t, navyCells(b.ex.cmdV.C), "the command prompt draws no window background")
 
 	tab := b.ex.comp.Browser().NewTab(workspaceapi.URI{}, 'x', "tab", browsertest.NewTestHandler(), nil)
 	require.NoError(t, b.ex.comp.Browser().Focus().SetContent(tab))
@@ -4856,6 +5390,144 @@ func TestExRestyle(t *testing.T) {
 	}
 	require.Len(t, corner, 1, "the notification draws with the restyled frame")
 	assert.True(t, w.images[corner[0]], "the notification draws the reloaded image over its corner")
+}
+
+func TestCommandPromptTakesTheFocusBackground(t *testing.T) {
+	const width, height = 40, 20
+	teal := tcomponent.WindowBackground{Attr: term.Attributes{Bg: term.ColorTeal}}
+	tests := []struct {
+		name  string
+		focus *tcomponent.WindowBackground
+		// theme is the theme's focus background colour.
+		theme term.Color
+		// wantPrompt reports whether the prompt takes the focus
+		// background, and the window under it loses it.
+		wantPrompt bool
+	}{
+		{name: "with a focus background", focus: &teal, wantPrompt: true},
+		{name: "without one"},
+		{name: "with the theme's", theme: term.ColorTeal, wantPrompt: true},
+		{
+			name:  "the config's wins over the theme's",
+			focus: &teal, theme: term.ColorNavy, wantPrompt: true,
+		},
+		{
+			name:  "an empty one turns the theme's off",
+			focus: &tcomponent.WindowBackground{}, theme: term.ColorTeal,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wmCfg := thandler.DefaultWindowManagerConfig()
+			wmCfg.FocusBackground = tt.focus
+			b := newExForTesting(t, texttest.NopEditor(),
+				text.WithCommandKey(testCommandKey), text.WithWindowManagerConfig(wmCfg))
+			defer b.Close()
+			b.ex.setThemeColors(ThemeColors{FocusBackground: tt.theme})
+			b.Resize(width, height)
+			browser := b.ex.comp.Browser()
+			browser.Split(browserapi.OrientationRight, browser.Focus(), browsertest.NewTestHandler())
+
+			// tealCells returns how many cells are teal inside the prompt
+			// and outside it.
+			tealCells := func() (inside, outside int) {
+				t.Helper()
+				w := term.NewStringWriter(width, height)
+				b.Draw(w)
+				require.NoError(t, w.Flush())
+				for i, c := range w.Cells() {
+					if c.Bg != term.ColorTeal {
+						continue
+					}
+					ev := term.Event{MouseX: i % width, MouseY: i / width}
+					if b.ex.cmd != nil && !b.ex.promptClickOutside(ev) {
+						inside++
+					} else {
+						outside++
+					}
+				}
+				return inside, outside
+			}
+			_, before := tealCells()
+			assert.Equal(t, tt.wantPrompt, before > 0, "the focus window's background")
+
+			b.ex.openCommandPrompt()
+			require.NotNil(t, b.ex.cmd)
+			inside, outside := tealCells()
+			assert.Equal(t, tt.wantPrompt, inside > 0, "the prompt's background")
+			assert.Zero(t, outside, "no window under the prompt keeps the focus background")
+
+			require.NoError(t, b.ex.cmdWin.Close())
+			_, after := tealCells()
+			assert.Equal(t, before, after, "closing the prompt gives the focus window its background back")
+		})
+	}
+}
+
+func TestExFocusBackgroundFollowsTheTheme(t *testing.T) {
+	const width, height = 40, 20
+	themeBg, configBg := term.NewRGBColor(1, 2, 3), term.NewRGBColor(4, 5, 6)
+	b := newExForTesting(t, texttest.NopEditor(), text.WithCommandKey(testCommandKey))
+	defer b.Close()
+	b.Resize(width, height)
+	browser := b.ex.comp.Browser()
+	browser.Split(browserapi.OrientationRight, browser.Focus(), browsertest.NewTestHandler())
+
+	// cells returns how many cells of the screen, and of the open command
+	// prompt, have the background bg.
+	cells := func(bg term.Color) (screen, prompt int) {
+		t.Helper()
+		w := term.NewStringWriter(width, height)
+		b.Draw(w)
+		require.NoError(t, w.Flush())
+		for i, c := range w.Cells() {
+			if c.Bg != bg {
+				continue
+			}
+			screen++
+			ev := term.Event{MouseX: i % width, MouseY: i / width}
+			if b.ex.cmd != nil && !b.ex.promptClickOutside(ev) {
+				prompt++
+			}
+		}
+		return screen, prompt
+	}
+	restyle := func(wm map[string]any) {
+		t.Helper()
+		cfg := ideConfig{cfg: map[string]any{
+			"browser": map[string]any{"window_manager": wm},
+		}, errors: map[string]error{}}
+		style := cfg.hudStyle()
+		require.Empty(t, cfg.errors)
+		b.ex.restyle(style, nil, nil)
+	}
+
+	screen, _ := cells(themeBg)
+	require.Zero(t, screen, "a theme without a focus background colours nothing")
+
+	b.ex.setThemeColors(ThemeColors{FocusBackground: themeBg})
+	screen, _ = cells(themeBg)
+	assert.NotZero(t, screen, "a theme change colours the focus window")
+
+	restyle(map[string]any{})
+	screen, _ = cells(themeBg)
+	assert.NotZero(t, screen, "a restyle without focus background keys keeps the theme's")
+
+	b.ex.openCommandPrompt()
+	require.NotNil(t, b.ex.cmd)
+	_, prompt := cells(themeBg)
+	assert.NotZero(t, prompt, "the prompt takes the theme's focus background")
+	b.ex.setThemeColors(ThemeColors{})
+	screen, _ = cells(themeBg)
+	assert.Zero(t, screen, "a theme change while the prompt is open restyles it")
+	require.NoError(t, b.ex.cmdWin.Close())
+
+	b.ex.setThemeColors(ThemeColors{FocusBackground: themeBg})
+	restyle(map[string]any{"focus_background_attr": map[string]any{"bg": "#040506"}})
+	screen, _ = cells(themeBg)
+	assert.Zero(t, screen, "the config's focus background replaces the theme's")
+	screen, _ = cells(configBg)
+	assert.NotZero(t, screen, "the config's focus background colours the focus window")
 }
 
 func TestCommandPromptHasNoWindowBar(t *testing.T) {
@@ -5833,21 +6505,74 @@ func TestIntegrationCompanionTerminal(t *testing.T) {
 	handlertest.TestHandlerSequence(t, b, 20, 10, cases)
 }
 
-func TestTerminalWriteOpensSavePrompt(t *testing.T) {
-	b := newExForTesting(t, texttest.NopEditor())
-	defer b.Close()
+func TestTerminalWriteIsInvalid(t *testing.T) {
+	cases := []struct {
+		desc string
+		open func(*ex) error
+	}{
+		{"window", func(e *ex) error { return e.terminalnew(context.Background(), "output") }},
+		{"tab", func(e *ex) error { return e.terminalnewtab(context.Background(), "output") }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			b := newExForTesting(t, texttest.NopEditor())
+			defer b.Close()
+			require.NoError(t, tc.open(b.ex))
+			assert.ErrorIs(t, b.ex.flush(context.Background()), textapi.ErrInvalidSave)
+			assert.ErrorIs(t, b.ex.forceFlush(context.Background()), textapi.ErrInvalidSave)
+		})
+	}
+}
 
-	require.NoError(t, b.ex.terminalnew(context.Background(), "terminal output"))
-	require.NoError(t, b.ex.flush(context.Background()))
-	require.Nil(t, b.ex.cmd)
+func TestWriteReportsTheSaveToACallerThatWaits(t *testing.T) {
+	cases := []struct {
+		cmd   string
+		files []string
+	}{
+		{"write", []string{"a.txt"}},
+		{"write!", []string{"a.txt"}},
+		{"writeall", []string{"a.txt", "b.txt"}},
+		{"writeall!", []string{"a.txt", "b.txt"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.cmd, func(t *testing.T) {
+			cfg := defaultConfigWithWrap(false)
+			mu, sched, drain := buildTestSchedulerForCfg(t, &cfg)
+			manager := workspace.NewManager(config.NopConfig(), sched)
+			require.NoError(t, manager.RegisterScheme(workspace.MemoryScheme, workspace.NewMemoryScheme))
+			require.NoError(t, manager.RegisterScheme(workspace.FileScheme, workspace.NewFileScheme))
+			dir := t.TempDir()
+			uri, err := workspaceapi.ParseURI("file://" + dir)
+			require.NoError(t, err)
+			for _, name := range tc.files {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("clean\n"), 0o644))
+			}
+			m := newTestWorkspaceManagerHandlerWithManager(t, manager, mu, drain, uri, cfg)
+			t.Cleanup(func() { require.NoError(t, m.Close()) })
+			h := newSafeHandler(m)
+			h.Resize(30, 9)
+			m.quiesce()
+			x := m.focusEx()
+			for _, name := range tc.files {
+				m.locked(func() { require.NoError(t, x.dispatchCommand("edit", name)) })
+				m.quiesce()
+				feedLiteral(t, h, "ix")
+				h.Handle(term.Event{Type: term.EventKey, Key: term.KeyEsc})
+			}
 
-	var doc terminalSessionDocument
-	require.NoError(t, b.ex.terminalSessionStorage().Get(context.Background(),
-		terminalSessionDocumentID("terminal-saved"), &doc))
-	require.Equal(t, "terminal-saved", doc.Name)
-	require.Equal(t, terminalSessionDocumentKind, doc.Kind,
-		"saved sessions must carry the kind the completer filters on")
-	require.Contains(t, term.CellsToString(doc.Snapshot.ActiveCells()), "terminal output")
+			ctx, w := resultWaitCtx()
+			m.locked(func() {
+				require.NoError(t, x.dispatchCommandCtx(ctx, tc.cmd))
+				require.True(t, w.Claimed, "the caller must wait for the save to finish")
+			})
+			require.NoError(t, awaitWaiter(t, m, w))
+			for _, name := range tc.files {
+				got, err := os.ReadFile(filepath.Join(dir, name))
+				require.NoError(t, err)
+				assert.Equal(t, "xclean\n", string(got), name)
+			}
+		})
+	}
 }
 
 func TestTerminalNewForwardsShellArgument(t *testing.T) {
@@ -5891,7 +6616,7 @@ func TestTerminalNewForwardsShellArgument(t *testing.T) {
 				defer b.Close()
 				var captured []string
 				var captureCalled bool
-				b.ex.newEmulatorHandler = func(args []string) (vtereservoir.VTE, error) {
+				b.ex.newEmulatorHandler = func(args []string) (vte.View, error) {
 					captureCalled = true
 					captured = append([]string(nil), args...)
 					h := newTestVteWithConfig(args)
@@ -5979,12 +6704,12 @@ func TestSetExecutorPreservesReservoirCapacity(t *testing.T) {
 	b := newExForReservoirTesting(t, []string{"sh"}, 3)
 	defer b.Close()
 
-	require.Equal(t, 3, b.ex.initialReservoirCapacity)
+	require.Equal(t, 3, b.ex.terminals.cfg.ReservoirCapacity)
 
 	// Before setExecutor, drain the reservoir's pending initCap so we
 	// have a known starting state, then snapshot the configured
 	// capacity.
-	first := b.ex.reservoir
+	first := b.ex.terminals.reservoir
 	require.NotNil(t, first)
 
 	// Trigger setExecutor with the original executor; the new
@@ -5992,9 +6717,9 @@ func TestSetExecutorPreservesReservoirCapacity(t *testing.T) {
 	// regardless of what the (just-closed) old reservoir reports.
 	b.ex.setExecutor(b.ex.executor.get(), b.ex.wsExecutor, b.ex.extensionsExecutor)
 
-	require.NotNil(t, b.ex.reservoir)
-	assert.NotSame(t, first, b.ex.reservoir)
-	assert.Equal(t, 3, b.ex.reservoir.InitialCapacity())
+	require.NotNil(t, b.ex.terminals.reservoir)
+	assert.NotSame(t, first, b.ex.terminals.reservoir)
+	assert.Equal(t, 3, b.ex.terminals.reservoir.InitialCapacity())
 }
 
 type reservoirTestEx struct {
@@ -6017,6 +6742,7 @@ func newExForReservoirTesting(
 
 	emCfg := vte.DefaultConfig()
 	emCfg.CommandAndArgs = shell
+	scheduler, mu := installDefaultTestScheduler(&emCfg)
 
 	e := new(ex)
 	e.syncCommandPrompt = true
@@ -6039,8 +6765,8 @@ func newExForReservoirTesting(
 	// real routing in ex.init exactly.
 	var reservoirGets atomic.Int64
 	var newCalls atomic.Int64
-	e.newEmulatorHandler = func(args []string) (vtereservoir.VTE, error) {
-		if e.reservoir != nil && argsMatchEmulatorShell(args, e.emulatorConfig.CommandAndArgs) {
+	e.newEmulatorHandler = func(args []string) (vte.View, error) {
+		if e.terminals.reservoir != nil && argsMatchEmulatorShell(args, e.emulatorConfig.CommandAndArgs) {
 			reservoirGets.Add(1)
 		} else {
 			newCalls.Add(1)
@@ -6051,83 +6777,382 @@ func newExForReservoirTesting(
 	e.pluginWaitTimeout = 1 * time.Second
 
 	return reservoirTestEx{
-		testEx:        testEx{ex: e},
+		testEx:        testEx{ex: e, mu: mu, scheduler: scheduler},
 		reservoirGets: &reservoirGets,
 		newCalls:      &newCalls,
 	}
 }
 
-func TestTerminalWriteUsesNextAvailableName(t *testing.T) {
-	b := newExForTesting(t, texttest.NopEditor())
-	defer b.Close()
+func TestTerminalCommands(t *testing.T) {
+	const job = 99
+	ctx := context.Background()
+	type fixture struct {
+		b   testEx
+		exe *fgPtyExecutor
+	}
+	// open shows a new terminal in the focused window.
+	open := func(t *testing.T, f fixture) (*asyncVTE, *workspacetest.Process) {
+		t.Helper()
+		require.NoError(t, f.b.ex.terminalnewtab(ctx))
+		f.b.waitAsyncVTELoads()
+		f.b.flushScheduled()
+		av, ok := f.b.ex.terminalInFocus()
+		require.True(t, ok)
+		return av.(*asyncVTE), <-f.exe.Started()
+	}
+	attachments := func(t *testing.T, f fixture, id vte.ID) int {
+		t.Helper()
+		info, ok := f.b.ex.terminals.info(id)
+		if !ok {
+			return -1
+		}
+		return info.Attachments
+	}
+	// settle runs what the terminals call back with on the event loop
+	// until they wait on nothing.
+	settle := func(f fixture) {
+		for {
+			f.b.waitAsyncVTELoads()
+			f.b.scheduler.mu.Lock()
+			idle := len(f.b.scheduler.pending) == 0
+			f.b.scheduler.mu.Unlock()
+			if idle {
+				return
+			}
+			f.b.flushScheduled()
+		}
+	}
+	press := func(t *testing.T, f fixture, ev term.Event) {
+		t.Helper()
+		_, handled := f.b.Handle(ev)
+		require.True(t, handled)
+		settle(f)
+	}
+	key := func(ch rune) term.Event { return term.Event{Type: term.EventKey, Ch: ch} }
+	asks := func(t *testing.T, f fixture) {
+		t.Helper()
+		settle(f)
+		require.Equal(t, 1, f.b.comp.Browser().FloatingWindows(), "it asks")
+	}
+	shown := func(f fixture, av *asyncVTE) bool {
+		_, ok := f.b.comp.Browser().Tab(av.URI())
+		return ok
+	}
+	cases := []struct {
+		desc string
+		run  func(t *testing.T, f fixture)
+	}{{
+		desc: "terminaldetach keeps an idle shell for terminalattach",
+		run: func(t *testing.T, f fixture) {
+			av, p := open(t, f)
+			f.exe.fg.Store(int64(p.Pid))
+			require.NoError(t, f.b.ex.terminaldetach(ctx))
+			_, shown := f.b.comp.Browser().Tab(av.URI())
+			assert.False(t, shown, "its tab closes")
+			assert.Equal(t, 0, attachments(t, f, av.ID()))
+			assert.Equal(t, 0, f.b.runningDetachedCount(),
+				"an idle shell does not hold quitting back")
 
-	require.NoError(t, b.ex.terminalnew(context.Background(), "terminal output"))
-	require.NoError(t, b.ex.flush(context.Background()))
-	require.NoError(t, b.ex.flush(context.Background()))
-
-	var doc terminalSessionDocument
-	require.NoError(t, b.ex.terminalSessionStorage().Get(context.Background(),
-		terminalSessionDocumentID("terminal-saved-1"), &doc))
-	require.Equal(t, "terminal-saved-1", doc.Name)
-}
-
-func TestTerminalSaveAndResume(t *testing.T) {
-	b := newExForTesting(t, texttest.NopEditor())
-	defer b.Close()
-
-	require.NoError(t, b.ex.terminalnew(context.Background(), "terminal output"))
-	require.NoError(t, b.ex.terminalsave(context.Background(), "demo"))
-	require.NoError(t, b.ex.terminalresume(context.Background(), "demo"))
-
-	content, err := b.ex.invokeWindow().Content()
-	require.NoError(t, err)
-	tab, ok := content.(*browser.Tab)
-	require.True(t, ok)
-	session, ok := tab.Handler().(*testVte)
-	require.True(t, ok)
-	require.True(t, session.restoredSnapshot)
-	require.Contains(t, session.initialCmd, "terminal output")
-	cursor, _, _ := session.Cursor()
-	require.Equal(t, term.Coordinates{X: 4, Y: 1}, cursor)
-	require.Equal(t, 2, session.SeekOffset())
-}
-
-func TestTerminalResumeFindsSessionsSavedBeforeThePartitionMove(t *testing.T) {
-	b := newExForTesting(t, texttest.NopEditor())
-	defer b.Close()
-
-	require.NoError(t, b.ex.storage.Set(context.Background(),
-		terminalSessionDocumentID("legacy"), terminalSessionDocument{
-			Name:     "legacy",
-			Snapshot: vte.Snapshot{Schema: 1, Title: "old"},
-		}))
-	require.NoError(t, b.ex.terminalresume(context.Background(), "legacy"))
-
-	content, err := b.ex.invokeWindow().Content()
-	require.NoError(t, err)
-	tab, ok := content.(*browser.Tab)
-	require.True(t, ok)
-	session, ok := tab.Handler().(*testVte)
-	require.True(t, ok)
-	require.True(t, session.restoredSnapshot)
-
-	var moved terminalSessionDocument
-	require.NoError(t, b.ex.terminalSessionStorage().Get(context.Background(),
-		terminalSessionDocumentID("legacy"), &moved))
-	require.Equal(t, terminalSessionDocumentKind, moved.Kind)
-	require.ErrorIs(t, b.ex.storage.Get(context.Background(),
-		terminalSessionDocumentID("legacy"), &moved), storageapi.ErrNotFound,
-		"a resumed legacy session must leave the listed partition")
-
-	require.ErrorIs(t,
-		b.ex.terminalresume(context.Background(), "missing"), storageapi.ErrNotFound)
+			require.NoError(t, f.b.ex.terminalattach(ctx))
+			f.b.waitAsyncVTELoads()
+			f.b.flushScheduled()
+			again, ok := f.b.ex.terminalInFocus()
+			require.True(t, ok)
+			assert.Equal(t, av.ID(), again.ID())
+			assert.Equal(t, 1, attachments(t, f, av.ID()))
+			require.EqualError(t, f.b.ex.terminalattach(ctx), "no detached terminal")
+		},
+	}, {
+		desc: "terminalattach opens another view of a shown terminal",
+		run: func(t *testing.T, f fixture) {
+			av, _ := open(t, f)
+			require.NoError(t, f.b.ex.terminalattach(ctx, string(av.ID())[:terminalIDLength]))
+			f.b.waitAsyncVTELoads()
+			f.b.flushScheduled()
+			again, ok := f.b.ex.terminalInFocus()
+			require.True(t, ok)
+			assert.NotSame(t, av, again)
+			assert.Equal(t, 2, attachments(t, f, av.ID()))
+			_, shown := f.b.comp.Browser().Tab(av.URI())
+			assert.True(t, shown, "the first view stays")
+		},
+	}, {
+		desc: "terminals complete detached ones first",
+		run: func(t *testing.T, f fixture) {
+			first, _ := open(t, f)
+			second, p := open(t, f)
+			f.exe.fg.Store(int64(p.Pid))
+			require.NoError(t, f.b.ex.terminaldetach(ctx))
+			it, _, err := f.b.ex.completeTerminals(ctx, textapi.Command{})
+			require.NoError(t, err)
+			var got []string
+			for {
+				c, ok := it.Next(ctx)
+				if !ok {
+					break
+				}
+				got = append(got, command.UnquoteToken(c))
+			}
+			require.NoError(t, it.Err())
+			require.Len(t, got, 2)
+			assert.True(t, strings.HasPrefix(got[0],
+				string(second.ID())[:terminalIDLength]+" (detached, idle) "), got[0])
+			assert.True(t, strings.HasPrefix(got[1],
+				string(first.ID())[:terminalIDLength]+" ("), got[1])
+			info, err := f.b.ex.terminals.lookup([]string{got[0]})
+			require.NoError(t, err, "a candidate names its terminal")
+			assert.Equal(t, second.ID(), info.ID)
+		},
+	}, {
+		desc: "terminalclose ends an idle shell at once",
+		run: func(t *testing.T, f fixture) {
+			av, p := open(t, f)
+			f.exe.fg.Store(int64(p.Pid))
+			require.NoError(t, f.b.ex.terminalclose(ctx))
+			f.b.waitAsyncVTELoads()
+			f.b.flushScheduled()
+			assert.Equal(t, -1, attachments(t, f, av.ID()))
+			assert.Zero(t, f.b.comp.Browser().FloatingWindows())
+		},
+	}, {
+		desc: "terminalclose asks before ending a job",
+		run: func(t *testing.T, f fixture) {
+			av, _ := open(t, f)
+			f.exe.fg.Store(job)
+			require.NoError(t, f.b.ex.terminalclose(ctx))
+			f.b.waitAsyncVTELoads()
+			f.b.flushScheduled()
+			assert.Equal(t, 1, f.b.comp.Browser().FloatingWindows(), "it asks")
+			assert.Equal(t, 1, attachments(t, f, av.ID()))
+			_, handled := f.b.Handle(term.Event{Type: term.EventKey, Ch: 'y'})
+			require.True(t, handled)
+			assert.Equal(t, -1, attachments(t, f, av.ID()))
+		},
+	}, {
+		desc: "terminalclose asks before taking a terminal from a tab",
+		run: func(t *testing.T, f fixture) {
+			av, p := open(t, f)
+			f.exe.fg.Store(int64(p.Pid))
+			require.NoError(t, f.b.ex.terminalclose(ctx, string(av.ID())))
+			f.b.waitAsyncVTELoads()
+			f.b.flushScheduled()
+			assert.Equal(t, 1, f.b.comp.Browser().FloatingWindows(), "it asks")
+			_, handled := f.b.Handle(term.Event{Type: term.EventKey, Ch: 'y'})
+			require.True(t, handled)
+			assert.Equal(t, -1, attachments(t, f, av.ID()))
+			require.ErrorIs(t, f.b.ex.terminalclose(ctx, string(av.ID())),
+				vte.ErrNotFound)
+		},
+	}, {
+		desc: "a detached terminal is saved as a hidden tab",
+		run: func(t *testing.T, f fixture) {
+			_, p := open(t, f)
+			f.exe.fg.Store(job)
+			p.Print("make: building")
+			require.NoError(t, f.b.ex.terminaldetach(ctx))
+			require.Equal(t, 1, f.b.runningDetachedCount())
+			var sessions []idehistory.TerminalSession
+			require.Eventually(t, func() bool {
+				sessions = exSnapshotter{ex: f.b.ex}.Terminals()
+				return len(sessions) == 1 &&
+					strings.Contains(term.CellsToString(sessions[0].Snapshot.ActiveCells()), "make: building")
+			}, 5*time.Second, 5*time.Millisecond)
+			assert.True(t, sessions[0].Tab)
+			assert.False(t, sessions[0].Visible)
+			assert.Equal(t, 1, f.b.runningDetachedCount(),
+				"saving it leaves it detached")
+		},
+	}, {
+		desc: "tabclose ends an idle shell without asking",
+		run: func(t *testing.T, f fixture) {
+			av, p := open(t, f)
+			f.exe.fg.Store(int64(p.Pid))
+			require.NoError(t, f.b.ex.tabclose(ctx))
+			settle(f)
+			assert.Zero(t, f.b.comp.Browser().FloatingWindows())
+			assert.False(t, shown(f, av))
+			assert.Equal(t, -1, attachments(t, f, av.ID()))
+		},
+	}, {
+		desc: "tabclose asks about a job, and cancelling keeps its tab",
+		run: func(t *testing.T, f fixture) {
+			av, _ := open(t, f)
+			f.exe.fg.Store(job)
+			for _, cancel := range []term.Event{
+				{Type: term.EventKey, Key: term.KeyEnter},
+				{Type: term.EventKey, Key: term.KeyEsc},
+			} {
+				require.NoError(t, f.b.ex.tabclose(ctx))
+				asks(t, f)
+				assert.True(t, shown(f, av), "nothing closes before the answer")
+				press(t, f, cancel)
+				assert.Zero(t, f.b.comp.Browser().FloatingWindows())
+				assert.True(t, shown(f, av), "its tab stays")
+				assert.Equal(t, 1, attachments(t, f, av.ID()))
+			}
+		},
+	}, {
+		desc: "tabclose detaches a job",
+		run: func(t *testing.T, f fixture) {
+			av, _ := open(t, f)
+			f.exe.fg.Store(job)
+			require.NoError(t, f.b.ex.tabclose(ctx))
+			asks(t, f)
+			press(t, f, key('d'))
+			assert.False(t, shown(f, av))
+			assert.Equal(t, 0, attachments(t, f, av.ID()))
+			assert.Equal(t, 1, f.b.runningDetachedCount())
+		},
+	}, {
+		desc: "tabclose terminates a job",
+		run: func(t *testing.T, f fixture) {
+			av, _ := open(t, f)
+			f.exe.fg.Store(job)
+			require.NoError(t, f.b.ex.tabclose(ctx))
+			asks(t, f)
+			press(t, f, key('t'))
+			assert.False(t, shown(f, av))
+			assert.Equal(t, -1, attachments(t, f, av.ID()))
+			assert.Equal(t, 0, f.b.runningDetachedCount())
+		},
+	}, {
+		desc: "tabclose asks about a terminal that may be running something",
+		run: func(t *testing.T, f fixture) {
+			f.exe.unknown.Store(true)
+			av, _ := open(t, f)
+			require.NoError(t, f.b.ex.tabclose(ctx))
+			asks(t, f)
+			press(t, f, key('t'))
+			assert.Equal(t, -1, attachments(t, f, av.ID()))
+		},
+	}, {
+		desc: "tabclose closes a tab of a terminal another tab shows without asking",
+		run: func(t *testing.T, f fixture) {
+			av, _ := open(t, f)
+			f.exe.fg.Store(job)
+			require.NoError(t, f.b.ex.terminalattach(ctx, string(av.ID())[:terminalIDLength]))
+			settle(f)
+			again, ok := f.b.ex.terminalInFocus()
+			require.True(t, ok)
+			require.NotSame(t, av, again)
+			require.NoError(t, f.b.ex.tabclose(ctx))
+			settle(f)
+			assert.Zero(t, f.b.comp.Browser().FloatingWindows())
+			assert.False(t, shown(f, again.(*asyncVTE)))
+			assert.True(t, shown(f, av), "the other tab stays")
+			assert.Equal(t, 1, attachments(t, f, av.ID()))
+		},
+	}, {
+		desc: "the close icon asks about a job",
+		run: func(t *testing.T, f fixture) {
+			av, _ := open(t, f)
+			f.exe.fg.Store(job)
+			tab, ok := f.b.comp.Browser().Tab(av.URI())
+			require.True(t, ok)
+			f.b.ex.closeTabFromIcon(tab)
+			asks(t, f)
+			press(t, f, key('d'))
+			assert.False(t, shown(f, av))
+			assert.Equal(t, 0, attachments(t, f, av.ID()))
+		},
+	}, {
+		desc: "an answer closes the job's tab, not what its window shows by then",
+		run: func(t *testing.T, f fixture) {
+			av, _ := open(t, f)
+			f.exe.fg.Store(job)
+			win := f.b.ex.invokeWindow()
+			require.NoError(t, f.b.ex.tabclose(ctx))
+			asks(t, f)
+			file := mustURI(t, "file:///a.go")
+			_, err := f.b.ex.editFileURI(file, win, false)
+			require.NoError(t, err)
+			press(t, f, key('d'))
+			require.Zero(t, f.b.comp.Browser().FloatingWindows(), "it is answered")
+			assert.False(t, shown(f, av), "its tab closes out of sight")
+			assert.Equal(t, 0, attachments(t, f, av.ID()))
+			content, err := win.Content()
+			require.NoError(t, err)
+			tab, ok := content.(*browser.Tab)
+			require.True(t, ok)
+			assert.True(t, tab.URI().Equal(file), "the window keeps the file")
+		},
+	}, {
+		desc: "tabcloseall asks once about every job",
+		run: func(t *testing.T, f fixture) {
+			first, _ := open(t, f)
+			second, _ := open(t, f)
+			f.exe.fg.Store(job)
+			require.NoError(t, f.b.ex.tabcloseall(ctx))
+			asks(t, f)
+			press(t, f, key('d'))
+			assert.Zero(t, f.b.comp.Browser().FloatingWindows())
+			assert.Empty(t, f.b.comp.Tabs())
+			assert.Equal(t, 0, attachments(t, f, first.ID()))
+			assert.Equal(t, 0, attachments(t, f, second.ID()))
+			assert.Equal(t, 2, f.b.runningDetachedCount())
+		},
+	}, {
+		desc: "tabcloseinactive asks only about inactive jobs",
+		run: func(t *testing.T, f fixture) {
+			inactive, _ := open(t, f)
+			active, _ := open(t, f)
+			f.exe.fg.Store(job)
+			require.NoError(t, f.b.ex.tabcloseinactive(ctx))
+			asks(t, f)
+			press(t, f, key('t'))
+			assert.False(t, shown(f, inactive))
+			assert.Equal(t, -1, attachments(t, f, inactive.ID()))
+			assert.True(t, shown(f, active))
+			assert.Equal(t, 1, attachments(t, f, active.ID()))
+		},
+	}, {
+		desc: "tabcloseall asks about unsaved changes before a job",
+		run: func(t *testing.T, f fixture) {
+			av, _ := open(t, f)
+			f.exe.fg.Store(job)
+			dirty := mustURI(t, "file:///dirty.go")
+			_, err := f.b.ex.editFileURI(dirty, f.b.ex.invokeWindow(), false)
+			require.NoError(t, err)
+			editBuffer(t, f.b.ex, dirty, "ABC")
+			require.NoError(t, f.b.ex.tabcloseall(ctx))
+			asks(t, f)
+			press(t, f, key('y'))
+			assert.Len(t, f.b.comp.Tabs(), 1, "the file closes, the job's tab waits")
+			asks(t, f)
+			press(t, f, key('d'))
+			assert.Empty(t, f.b.comp.Tabs())
+			assert.Equal(t, 0, attachments(t, f, av.ID()))
+		},
+	}, {
+		desc: "tabcloseall keeps the tab of a job the user cancels",
+		run: func(t *testing.T, f fixture) {
+			av, _ := open(t, f)
+			f.exe.fg.Store(job)
+			_, err := f.b.ex.editFileURI(mustURI(t, "file:///a.go"), f.b.ex.invokeWindow(), false)
+			require.NoError(t, err)
+			require.NoError(t, f.b.ex.tabcloseall(ctx))
+			asks(t, f)
+			press(t, f, key('c'))
+			require.Len(t, f.b.comp.Tabs(), 1)
+			assert.True(t, shown(f, av))
+			assert.Equal(t, 1, attachments(t, f, av.ID()))
+		},
+	}}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			b := newExForTesting(t, texttest.NopEditor())
+			defer b.Close()
+			b.ex.Resize(80, 24)
+			tc.run(t, fixture{b: b, exe: useTestVTEs(t, b.ex)})
+		})
+	}
 }
 
 func TestOpenTerminalSessionsPersistAndRestore(t *testing.T) {
 	b := newExForTesting(t, texttest.NopEditor())
 	defer b.Close()
 	var terminalID int
-	b.ex.newEmulatorHandler = func(args []string) (vtereservoir.VTE, error) {
+	b.ex.newEmulatorHandler = func(args []string) (vte.View, error) {
 		terminalID++
 		h := newTestVteWithConfig(args)
 		uri, err := workspaceapi.ParseURI(fmt.Sprintf("terminaltest:///%d", terminalID))
@@ -6160,38 +7185,6 @@ func TestOpenTerminalSessionsPersistAndRestore(t *testing.T) {
 		restoredCommands = append(restoredCommands, session.initialCmd)
 	}
 	require.ElementsMatch(t, []string{"first terminal", "second terminal"}, restoredCommands)
-}
-
-func TestTerminalSessionCompletionListsUserSavedSessions(t *testing.T) {
-	b := newExForTesting(t, texttest.NopEditor())
-	defer b.Close()
-
-	require.NoError(t, b.ex.terminalnew(context.Background(), "terminal output"))
-	require.NoError(t, b.ex.terminalsave(context.Background(), "manual"))
-
-	it, _, err := b.ex.completeTerminalSessions(context.Background(), textapi.Command{})
-	require.NoError(t, err)
-	defer it.Close()
-
-	var names []string
-	for {
-		name, ok := it.Next(context.Background())
-		if !ok {
-			break
-		}
-		names = append(names, name)
-	}
-	require.NoError(t, it.Err())
-
-	require.Equal(t, []string{"manual"}, names)
-}
-
-func TestTerminalSaveCommandRequiresTerminal(t *testing.T) {
-	b := newExForTesting(t, texttest.NopEditor())
-	defer b.Close()
-
-	err := b.ex.terminalsave(context.Background(), "demo")
-	require.EqualError(t, err, "not a terminal")
 }
 
 type closeCountingStorage struct {
@@ -6245,28 +7238,20 @@ func TestExUsesSharedIDEStorage(t *testing.T) {
 	require.Equal(t, 0, storage.partitionCalls)
 	require.Same(t, storage, ex.storage)
 
-	// Saved terminal sessions live in their own partition, opened on
-	// demand and released with the ex so cached backend handles are not
-	// leaked per workspace.
-	_, _, err = ex.completeTerminalSessions(context.Background(), textapi.Command{})
-	require.NoError(t, err)
+	// The command prompt's frame images live in their own partition,
+	// opened on demand and released with the ex so cached backend
+	// handles are not leaked per workspace.
+	ex.frameGraphics()
+	ex.frameGraphics()
 	require.Equal(t, 1, storage.partitionCalls)
-	terminals := storage.partitions[idehistory.TerminalStatePartition]
-	require.NotNil(t, terminals)
-	// So do the command prompt's frame images.
-	ex.frameGraphics()
-	ex.frameGraphics()
-	require.Equal(t, 2, storage.partitionCalls)
 	frameImages := storage.partitions[frameImagesPartition]
 	require.NotNil(t, frameImages)
 
 	require.NoError(t, ex.Close())
 	require.Equal(t, 0, storage.closeCalls)
-	require.Equal(t, 1, terminals.closeCalls)
 	require.Equal(t, 1, frameImages.closeCalls)
 	require.NoError(t, ex.Close())
 	require.Equal(t, 0, storage.closeCalls)
-	require.Equal(t, 1, terminals.closeCalls)
 	require.Equal(t, 1, frameImages.closeCalls)
 }
 
@@ -6676,10 +7661,10 @@ func TestEditCompletion(t *testing.T) {
                     
  edi▐               
  edit               
+ editfileoncursor   
  keybindings        
  readfile           
- reloadfile!        
-                    `},
+ reloadfile!        `},
 		{":edit dawo⬇✌re✌^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
 			`                    
                     
@@ -6980,7 +7965,7 @@ func TestTerminalOnFocus(t *testing.T) {
 		ex := newExForTestingWithWorkspace(t, workspace.NewSchemeWorkspace(uri, scheme, inlineSchedule),
 			texttest.NopEditor(), testConfig, nopPublishEvent, clipboard.NewInMemory())
 		tvte := newTestVte()
-		ex.newEmulatorHandler = func(args []string) (vtereservoir.VTE, error) {
+		ex.newEmulatorHandler = func(args []string) (vte.View, error) {
 			assert.Equal(t, "echo bla", strings.Join(args, " "))
 			return tvte, nil
 		}
@@ -7034,7 +8019,7 @@ func TestTerminalOnFocus(t *testing.T) {
 		ex := newExForTestingWithWorkspace(t, workspace.NewSchemeWorkspace(uri, scheme, inlineSchedule),
 			texttest.NopEditor(), vte.DefaultConfig(), nopPublishEvent, clipboard.NewInMemory())
 		tvte := newTestVte()
-		ex.newEmulatorHandler = func([]string) (vtereservoir.VTE, error) { return tvte, nil }
+		ex.newEmulatorHandler = func([]string) (vte.View, error) { return tvte, nil }
 		t.Cleanup(func() { _ = ex.Close() })
 
 		ex.terminalnewtab(context.Background(), "echo", "bla")
@@ -7085,7 +8070,7 @@ func TestTerminalOnFocus(t *testing.T) {
 		ex := newExForTestingWithWorkspace(t, workspace.NewSchemeWorkspace(uri, scheme, inlineSchedule),
 			texttest.NopEditor(), testConfig, nopPublishEvent, clipboard.NewInMemory())
 		tvte := newTestVte()
-		ex.newEmulatorHandler = func([]string) (vtereservoir.VTE, error) {
+		ex.newEmulatorHandler = func([]string) (vte.View, error) {
 			return tvte, nil
 		}
 		t.Cleanup(func() { _ = ex.Close() })
@@ -7094,7 +8079,7 @@ func TestTerminalOnFocus(t *testing.T) {
 		ex.executePlugin(context.Background())
 		content, err := ex.invokeWindow().Content()
 		require.NoError(t, err)
-		_, ok := content.(vtereservoir.VTE)
+		_, ok := content.(vte.View)
 		require.True(t, ok)
 
 		require.Len(t, tvte.onFocusChange, 2)
@@ -7487,7 +8472,7 @@ func TestOpenURLTerminalCommandGetsURLAsOneArgument(t *testing.T) {
 			defer b.Close()
 			b.Resize(100, 100)
 			var got []string
-			b.ex.newEmulatorHandler = func(args []string) (vtereservoir.VTE, error) {
+			b.ex.newEmulatorHandler = func(args []string) (vte.View, error) {
 				got = append([]string(nil), args...)
 				return newTestVte(), nil
 			}
@@ -7598,7 +8583,7 @@ func TestPromptHandsShellLinesOverAsTyped(t *testing.T) {
 			defer b.Close()
 			b.Resize(100, 100)
 			var got []string
-			b.ex.newEmulatorHandler = func(args []string) (vtereservoir.VTE, error) {
+			b.ex.newEmulatorHandler = func(args []string) (vte.View, error) {
 				got = append([]string(nil), args...)
 				return newTestVte(), nil
 			}
@@ -7692,6 +8677,50 @@ func TestOnLinkClick(t *testing.T) {
 	openErr = errors.New("boom")
 	assert.True(t, b.ex.onLinkClick(parse("https://example.com/%24")))
 	assert.Equal(t, []string{"open https://example.com/%24: boom"}, notes.errorMessages())
+}
+
+func TestOpenFileAtPositions(t *testing.T) {
+	clip := clipboard.NewInMemory()
+	e, fileScheme, tempDir := newExForTestingFileWorkspace(t, clip)
+	defer func() { require.NoError(t, e.Close()) }()
+	defer func() { require.NoError(t, fileScheme.Close()) }()
+
+	const relPath = "cursor.go"
+	var content strings.Builder
+	for i := range 50 {
+		fmt.Fprintf(&content, "line %d\n", i+1)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, relPath),
+		[]byte(content.String()), 0o644))
+
+	uri, err := e.workspace.URI(relPath)
+	require.NoError(t, err)
+	e.Resize(80, 24)
+
+	editor := func() text.Handler {
+		tab, ok := e.comp.FocusTab()
+		require.True(t, ok, "a tab must be focused")
+		h, ok := tab.Handler().(text.Handler)
+		require.True(t, ok, "the focused tab must hold an editor")
+		return h
+	}
+
+	// Open the file and put the cursor somewhere other than the start.
+	require.NoError(t, e.openFileAt(uri, 4, 3))
+	assert.Equal(t, term.Coordinates{Y: 3, X: 2}, editor().CursorAtScroll())
+
+	// A line of zero leaves the cursor where it is.
+	require.NoError(t, e.openFileAt(uri, 0, 0))
+	assert.Equal(t, term.Coordinates{Y: 3, X: 2}, editor().CursorAtScroll(),
+		"a link without a position must not move the cursor")
+
+	// A line with a column lands on both.
+	require.NoError(t, e.openFileAt(uri, 2, 5))
+	assert.Equal(t, term.Coordinates{Y: 1, X: 4}, editor().CursorAtScroll())
+
+	// A line with a column of zero starts at the first column.
+	require.NoError(t, e.openFileAt(uri, 2, 0))
+	assert.Equal(t, term.Coordinates{Y: 1, X: 0}, editor().CursorAtScroll())
 }
 
 func TestBrowserShow(t *testing.T) {
@@ -8746,38 +9775,26 @@ func TestExEchoMultipleArgs(t *testing.T) {
 	assert.Equal(t, term.KeyEnter, published[1].Key)
 }
 
-func TestSearchAstAliasesFromRuneStar(t *testing.T) {
-	// Source of truth: cmd/rune/rune.star. Keep these in sync with
-	// the strings declared there.
-	const (
-		searchfuncBody = `echo {prompt}searchast<space>locals.scm<space>local.definition.method|local.definition.function<enter>`
-		searchvarBody  = `echo {prompt}searchast<space>locals.scm<space>local.definition.var<enter>`
-		searchtypeBody = `echo {prompt}searchast<space>locals.scm<space>local.definition.type<enter>`
+func TestCommandListAliasShadowsCommand(t *testing.T) {
+	b := newExForTesting(t, texttest.NopEditor(),
+		text.WithCommandKey(testCommandKey),
+		text.WithCommandAliases(map[string]text.CommandAlias{
+			"edit":  {Commands: []string{"echo shadowed"}},
+			"hello": {Commands: []string{"echo hello"}},
+		}),
 	)
-	cases := []struct {
-		alias string
-		body  string
-	}{
-		{"searchfunc", searchfuncBody},
-		{"searchvar", searchvarBody},
-		{"searchtype", searchtypeBody},
-	}
-	for _, tc := range cases {
-		t.Run(tc.alias, func(t *testing.T) {
-			publishEvent := func(ev term.Event) bool { return true }
-			e := newExForTestingWithWorkspace(t, &testLoader{},
-				texttest.NopEditor(), vte.DefaultConfig(),
-				publishEvent, clipboard.NewInMemory(),
-				text.WithCommandKey(testCommandKey),
-				text.WithCommandAliases(map[string]text.CommandAlias{
-					tc.alias: {Commands: []string{tc.body}},
-				}),
-			)
-			defer e.Close()
+	defer b.Close()
 
-			require.NoError(t, e.dispatchCommand(tc.alias))
-		})
+	byName := map[string][]command.Manual{}
+	for _, man := range b.ex.commandList() {
+		byName[man.Name] = append(byName[man.Name], man)
 	}
+	require.Len(t, byName["edit"], 1, "a command an alias shadows is listed once")
+	assert.Equal(t, []string{"echo shadowed"}, byName["edit"][0].AliasOf,
+		"the listed entry is the alias, which is what runs")
+	require.Len(t, byName["hello"], 1)
+	require.Len(t, byName["quit"], 1)
+	assert.Empty(t, byName["quit"][0].AliasOf)
 }
 
 func TestDispatchAliasCycle(t *testing.T) {
@@ -9750,6 +10767,14 @@ func touchTestFile(t *testing.T, scheme schemeapi.Scheme, name string) {
 	require.NoError(t, f.Sync())
 }
 
+func writeTestFile(t *testing.T, scheme schemeapi.Scheme, name, contents string) {
+	f, werr := scheme.OpenFile(name, os.O_CREATE|os.O_WRONLY, 0666)
+	require.Nil(t, werr)
+	_, err := f.Write([]byte(contents))
+	require.NoError(t, err)
+	require.NoError(t, f.Sync())
+}
+
 func testCommandOverlayConfig() text.CommandOverlayConfig {
 	return text.CommandOverlayConfig{
 		ShowManual:       false,
@@ -9786,6 +10811,11 @@ func newTestVteWithConfig(initialCmd []string) *testVte {
 
 func (t *testVte) Handle(ev term.Event) (bool, bool) {
 	return false, false
+}
+
+// ID is unique to t and unknown to every workspace.
+func (t *testVte) ID() vte.ID {
+	return vte.ID(fmt.Sprintf("test-%p", t))
 }
 
 func (t *testVte) SeekUp() bool {

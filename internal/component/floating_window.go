@@ -17,6 +17,7 @@
 package component
 
 import (
+	"image"
 	"unsafe"
 
 	"github.com/unstablebuild/rune-go-sdk/component"
@@ -34,6 +35,8 @@ type floatingNode struct {
 	minimizedPadding            int
 	noBar                       bool
 	title                       string
+	barCharSet                  *WindowBarCharSet
+	background                  *WindowBackground
 	moved                       bool
 	maximized                   bool
 	restoreAlignment            component.Alignment
@@ -44,6 +47,10 @@ type floatingNode struct {
 
 	wm      *WindowManager
 	content component.Virtual[component.Floating]
+	// contentWriter places the frame's content and borderWriter its
+	// border when the window manager draws the border; they are kept to
+	// draw without allocating.
+	contentWriter, borderWriter component.VirtualWriter
 }
 
 // reachableBarCells is how many cells of a moved window's bar stay on
@@ -113,13 +120,54 @@ func (w *floatingNode) Draw(wr term.Writer) {
 	if desiredWidth != w.desiredWidth || desiredHeight != w.desiredHeight {
 		w.resize()
 	}
-	// clear content
-	for y := w.realOffset.Y; y < w.realOffset.Y+w.realHeight; y++ {
-		for x := w.realOffset.X; x < w.realOffset.X+w.realWidth; x++ {
+	frame, ok := w.bordered()
+	if !ok {
+		if inner, ok := w.ownBorderInterior(); ok {
+			w.clear(wr, term.Coordinates{X: inner.Min.X, Y: inner.Min.Y}, inner.Dx(), inner.Dy())
+		} else {
+			w.clear(wr, w.realOffset, w.realWidth, w.realHeight)
+		}
+		w.content.Draw(wr)
+		return
+	}
+	// The window manager draws the border after the content, over the
+	// cells under the window, which its images show through their
+	// transparent pixels.
+	pos := frame.ContentPosition()
+	pos.X += w.realOffset.X
+	pos.Y += w.realOffset.Y
+	width, height := frame.ContentSize()
+	w.clear(wr, pos, width, height)
+	w.contentWriter = component.VirtualWriter{Writer: wr, Offset: pos, Width: width, Height: height}
+	frame.Content().Draw(&w.contentWriter)
+}
+
+// bordered returns the frame of w when the window manager draws its
+// border rather than the frame, which is whenever the frame has one.
+func (w *floatingNode) bordered() (*component.Frame, bool) {
+	if !w.wm.config.Frame || w.realWidth < 3 || w.realHeight < 3 {
+		return nil, false
+	}
+	return w.Content().(*component.Frame), true
+}
+
+// ownBorderInterior returns the cells inside the border w's content
+// draws of its own, when WindowManagerConfig.FloatingOwnBorder says it
+// does, in the window manager's coordinates.
+func (w *floatingNode) ownBorderInterior() (image.Rectangle, bool) {
+	if !w.wm.config.FloatingOwnBorder || w.wm.config.Frame || w.realWidth < 3 || w.realHeight < 3 {
+		return image.Rectangle{}, false
+	}
+	return image.Rect(1, 1, w.realWidth-1, w.realHeight-1).
+		Add(image.Pt(w.realOffset.X, w.realOffset.Y)), true
+}
+
+func (w *floatingNode) clear(wr term.Writer, pos term.Coordinates, width, height int) {
+	for y := pos.Y; y < pos.Y+height; y++ {
+		for x := pos.X; x < pos.X+width; x++ {
 			wr.SetCell(term.Coordinates{Y: y, X: x}, term.Cell{})
 		}
 	}
-	w.content.Draw(wr)
 }
 
 func (w *floatingNode) SetContentResize(c tui.Component, resize bool) (

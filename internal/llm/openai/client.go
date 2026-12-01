@@ -73,6 +73,10 @@ type Config struct {
 	// DisableMaxOutputTokens prevents Responses requests from sending an
 	// explicit output limit to providers that manage it server-side.
 	DisableMaxOutputTokens bool
+	// SupportsSpeed reports whether the endpoint can run a model at a speed.
+	// Requests for an unsupported speed run at standard speed. Nil means the
+	// endpoint takes no speed, so no request sends one.
+	SupportsSpeed func(model string, speed llmapi.Speed) bool
 
 	// A list of tools the model may call.
 	Tools []llmapi.Tool
@@ -408,9 +412,13 @@ type modelEncoder struct {
 	tokensPerName    int
 }
 
+// fallbackEncodingModel names the tiktoken-go encoding used for models it
+// does not recognise.
+const fallbackEncodingModel = "gpt-4"
+
 // encoderFor returns a per-model tiktoken encoder, cached across requests.
-// Falls back to the GPT4 encoder if the model is not recognised by
-// tiktoken-go.
+// Falls back to the fallbackEncodingModel encoder if the model is not
+// recognised by tiktoken-go.
 func (a *client) encoderFor(modelName string) *modelEncoder {
 	if v, ok := a.encoders.Load(modelName); ok {
 		return v.(*modelEncoder)
@@ -419,10 +427,10 @@ func (a *client) encoderFor(modelName string) *modelEncoder {
 	if err != nil {
 		slog.Warn("token counting might be off: encoding error",
 			"model", modelName, "error", err)
-		tkm, err = tiktoken.EncodingForModel(GPT4)
+		tkm, err = tiktoken.EncodingForModel(fallbackEncodingModel)
 		if err != nil {
 			panic(fmt.Errorf("fallback encoding for model "+
-				"from %s to %s failed: %v", modelName, GPT4, err))
+				"from %s to %s failed: %v", modelName, fallbackEncodingModel, err))
 		}
 	}
 	enc := &modelEncoder{tk: tkm, tokensPerMessage: 3, tokensPerName: 1}
@@ -481,6 +489,12 @@ func (a *client) CreateCompletion(
 				Message: warning,
 			},
 		}
+	}
+
+	// The chat keeps its speed across model switches, so a speed this model
+	// lacks is an expected state rather than a mistake worth a warning.
+	if a.config.SupportsSpeed == nil || !a.config.SupportsSpeed(model.Name, request.Speed) {
+		request.Speed = ""
 	}
 
 	var it iterator.Iterator[llmapi.Event]
@@ -570,6 +584,15 @@ func (a *client) createResponsesCompletion(
 		if summary != "" {
 			params.Reasoning.Summary = shared.ReasoningSummary(summary)
 		}
+	}
+
+	// Speed is already normalized by CreateCompletion. Fast maps to "priority"
+	// because that is what the Codex backend accepts; the OpenAI API takes it too.
+	switch request.Speed {
+	case llmapi.SpeedFast:
+		params.ServiceTier = responses.ResponseNewParamsServiceTier("priority")
+	case llmapi.SpeedUltrafast:
+		params.ServiceTier = responses.ResponseNewParamsServiceTier("ultrafast")
 	}
 
 	if !a.config.DisableMaxOutputTokens {

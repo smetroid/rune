@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"syscall"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/unstablebuild/blue/logging"
@@ -54,6 +55,9 @@ type ptyWriteQueue struct {
 }
 
 func newPtyWriteQueue(ctx context.Context, master workspaceapi.File) (*ptyWriteQueue, bool) {
+	if _, ok := master.(syscall.Conn); !ok {
+		return nil, false
+	}
 	fd := int(master.Fd())
 	if fd <= 2 {
 		return nil, false
@@ -122,6 +126,11 @@ func (q *ptyWriteQueue) writeAll(p []byte) error {
 		p = p[n:]
 		if err == nil {
 			continue
+		}
+		// The write notices the slave closing first when it goes away
+		// between the poll and the write.
+		if errors.Is(err, syscall.EIO) {
+			return errPtyHangup
 		}
 		if !errors.Is(err, unix.EAGAIN) {
 			return err

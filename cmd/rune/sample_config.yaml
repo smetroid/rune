@@ -7,8 +7,15 @@
 # Path to the debug log. This property is not reloaded on reloadWorkspace.
 #log_path: ~/.rune/debug.log
 
+# Other config files to read before this one, in order: later files and
+# this file's own settings override earlier ones. Paths are relative to
+# this file; `~` and `$RUNE_DATADIR` expand. Installed packages add their
+# `$RUNE_DATADIR/etc/<package>.yaml` here.
+#include:
+#  - ~/dotfiles/rune/theme.yaml
+
 #gui:
-#  # Pick a theme by name. See the `guitheme` command for the full list of commands.
+#  # Pick a theme by name. See the `guithemecolors` command for the full list.
 #  default_theme: romero
 #  #font_size: 13
 #  # Lines scrolled per unit of mouse-wheel movement (higher is faster).
@@ -77,6 +84,8 @@
 #  #wallpaper_ascii: myAsciiArt
 #  #wallpaper_image: /path/to/image.png
 #  #wallpaper_image_ascii: /path/to/image.png
+#  # A Kage shader the GUI draws as the wallpaper, over the ones above.
+#  #wallpaper_shader: plasma  # a built-in shader, or /path/to/wallpaper.kage
 
 #telemetry:
 #  # Report anonymous usage and system information. Set to false to opt out.

@@ -19,6 +19,7 @@ package starlarkconfig
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"os"
@@ -108,12 +109,26 @@ func TestDecode(t *testing.T) {
 			wantCfg: map[string]any{"existing": "yes", "added": true},
 		},
 		{
-			name: "overlay mode rebind config replaces it",
+			name: "overlay mode rebind config layers over the base",
 			src: Source{
 				Src:  []byte(`config = {"only": 1}`),
-				Base: map[string]any{"existing": "gone"},
+				Base: map[string]any{"existing": "kept", "only": 0},
 			},
-			wantCfg: map[string]any{"only": 1},
+			wantCfg: map[string]any{"existing": "kept", "only": 1},
+		},
+		{
+			name: "overlay mode rebind keeps earlier mutations under it",
+			src: Source{
+				Src: []byte(`
+config["a"] = {"x": 1, "y": 1}
+config = {"a": {"y": 2}, "b": 3}
+`),
+				Base: map[string]any{},
+			},
+			wantCfg: map[string]any{
+				"a": map[string]any{"x": 1, "y": 2},
+				"b": 3,
+			},
 		},
 		{
 			name: "base FromGo error surfaces",
@@ -241,6 +256,100 @@ else:
 				},
 			},
 			wantErr: `builtin "echo" collides with predeclared param`,
+		},
+		{
+			name: "include is undefined in base mode",
+			src: Source{
+				Src:     []byte(`include("x.star"); config = {}`),
+				Include: func(string, map[string]any) (map[string]any, error) { return nil, nil },
+			},
+			wantErr: "undefined: include",
+		},
+		{
+			name: "include is undefined without a loader",
+			src: Source{
+				Src:  []byte(`include("x.star")`),
+				Base: map[string]any{},
+			},
+			wantErr: "undefined: include",
+		},
+		{
+			name: "include param collides with the builtin",
+			src: Source{
+				Src:     []byte(`config["x"] = 1`),
+				Params:  map[string]any{"include": "stomp"},
+				Base:    map[string]any{},
+				Include: func(string, map[string]any) (map[string]any, error) { return nil, nil },
+			},
+			wantErr: `param "include" collides with the include builtin`,
+		},
+		{
+			name: "include wants one string argument",
+			src: Source{
+				Src:     []byte(`include(1)`),
+				Base:    map[string]any{},
+				Include: func(string, map[string]any) (map[string]any, error) { return nil, nil },
+			},
+			wantErr: "include: for parameter 1: got int, want string",
+		},
+		{
+			name: "include merges at the call point and later statements win",
+			src: Source{
+				Src: []byte(`
+config["before"] = "script"
+config["shared"] = "script"
+include("layer.star")
+config["after"] = config["from_include"] + "!"
+config["shared"] = "script-after"
+`),
+				Base: map[string]any{"base": true},
+				Include: func(path string, current map[string]any) (map[string]any, error) {
+					if path != "layer.star" {
+						return nil, fmt.Errorf("unexpected path %q", path)
+					}
+					// The loader sees what the script set before the call.
+					if current["before"] != "script" || current["base"] != true {
+						return nil, fmt.Errorf("unexpected current %v", current)
+					}
+					current["from_include"] = "inc"
+					current["shared"] = "include"
+					return current, nil
+				},
+			},
+			wantCfg: map[string]any{
+				"base":         true,
+				"before":       "script",
+				"from_include": "inc",
+				"after":        "inc!",
+				"shared":       "script-after",
+			},
+		},
+		{
+			name: "rebind after include keeps the included keys",
+			src: Source{
+				Src: []byte(`
+include("layer.star")
+config = {"own": 1}
+`),
+				Base: map[string]any{},
+				Include: func(_ string, current map[string]any) (map[string]any, error) {
+					current["from_include"] = "inc"
+					return current, nil
+				},
+			},
+			wantCfg: map[string]any{"from_include": "inc", "own": 1},
+		},
+		{
+			name: "include error ends the script with it",
+			src: Source{
+				Src:      []byte("x = 1\ninclude(\"missing.star\")\n"),
+				Filename: "user.star",
+				Base:     map[string]any{},
+				Include: func(path string, _ map[string]any) (map[string]any, error) {
+					return nil, fmt.Errorf("include %q (from user.star): boom", path)
+				},
+			},
+			wantErr: `include "missing.star" (from user.star): boom`,
 		},
 	}
 
@@ -907,231 +1016,5 @@ func TestWriteConfigAssignment(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "write newline")
 		assert.ErrorIs(t, err, errFailingWriter)
-	})
-}
-
-// -- managed section ----------------------------------------------------------
-
-func TestRenderManagedSection(t *testing.T) {
-	t.Parallel()
-
-	t.Run("simple", func(t *testing.T) {
-		t.Parallel()
-		block, err := RenderManagedSection(map[string]any{
-			"env": map[string]any{"GOROOT": "/go"},
-		}, false)
-		require.NoError(t, err)
-		s := string(block)
-		assert.Contains(t, s, ManagedBegin)
-		assert.Contains(t, s, ManagedEnd)
-		assert.Contains(t, s, "rune_config = {")
-		assert.Contains(t, s, "def _rune_merge(dst, src):")
-		assert.Contains(t, s, "_rune_merge(config, rune_config)")
-		assert.NotContains(t, s, "config = {}")
-	})
-
-	t.Run("seed config when requested", func(t *testing.T) {
-		t.Parallel()
-		block, err := RenderManagedSection(map[string]any{"a": 1}, true)
-		require.NoError(t, err)
-		assert.Contains(t, string(block), "config = {}")
-	})
-}
-
-func TestParseManagedConfig(t *testing.T) {
-	t.Parallel()
-
-	t.Run("absent returns false", func(t *testing.T) {
-		t.Parallel()
-		cfg, ok, err := ParseManagedConfig([]byte("config = {}\n"))
-		require.NoError(t, err)
-		assert.False(t, ok)
-		assert.Nil(t, cfg)
-	})
-
-	t.Run("round-trip", func(t *testing.T) {
-		t.Parallel()
-		want := map[string]any{
-			"env":      map[string]any{"GOROOT": "/go"},
-			"settings": map[string]any{"indent": 4},
-		}
-		block, err := RenderManagedSection(want, false)
-		require.NoError(t, err)
-		got, ok, err := ParseManagedConfig(append([]byte("config = {}\n"), block...))
-		require.NoError(t, err)
-		require.True(t, ok)
-		assert.Equal(t, want, got)
-	})
-
-	t.Run("round-trip preserves None, lists, nesting, and scalar types", func(t *testing.T) {
-		t.Parallel()
-		want := map[string]any{
-			"feature": nil,
-			"plugins": []any{"a", "b"},
-			"nested":  map[string]any{"deep": map[string]any{"n": 7, "f": 1.5, "b": true}},
-			"s":       "hi",
-		}
-		block, err := RenderManagedSection(want, false)
-		require.NoError(t, err)
-		got, ok, err := ParseManagedConfig(append([]byte("config = {}\n"), block...))
-		require.NoError(t, err)
-		require.True(t, ok)
-		assert.Equal(t, want, got)
-	})
-
-	t.Run("malformed literal errors", func(t *testing.T) {
-		t.Parallel()
-		src := ManagedBegin + "\nrune_config = {\n    \"a\": (\n}\n" + ManagedEnd + "\n"
-		_, _, err := ParseManagedConfig([]byte(src))
-		require.Error(t, err)
-	})
-
-	t.Run("marker substring inside a value is not treated as a section", func(t *testing.T) {
-		t.Parallel()
-		// The begin marker text appears only as part of a longer line,
-		// never on its own line, so it must not be recognized.
-		src := "config = {\"note\": \"see " + ManagedBegin + " here\"}\n"
-		cfg, ok, err := ParseManagedConfig([]byte(src))
-		require.NoError(t, err)
-		assert.False(t, ok)
-		assert.Nil(t, cfg)
-	})
-}
-
-func TestUpsertManagedConfig(t *testing.T) {
-	t.Parallel()
-
-	t.Run("appends when absent", func(t *testing.T) {
-		t.Parallel()
-		src := []byte("config = {}\nconfig[\"x\"] = 1\n")
-		out, err := UpsertManagedConfig(src, map[string]any{"a": 1})
-		require.NoError(t, err)
-		s := string(out)
-		assert.True(t, strings.HasPrefix(s, "config = {}\nconfig[\"x\"] = 1\n"))
-		assert.Equal(t, 1, strings.Count(s, ManagedBegin))
-		// User content survives, file decodes with the merged value.
-		got, err := Decode(Source{Src: out})
-		require.NoError(t, err)
-		assert.Equal(t, 1, got["x"])
-		assert.Equal(t, 1, got["a"])
-	})
-
-	t.Run("replaces in place without duplicating", func(t *testing.T) {
-		t.Parallel()
-		src := []byte("config = {}\n")
-		first, err := UpsertManagedConfig(src, map[string]any{"a": 1})
-		require.NoError(t, err)
-		second, err := UpsertManagedConfig(first, map[string]any{"b": 2})
-		require.NoError(t, err)
-		assert.Equal(t, 1, strings.Count(string(second), ManagedBegin))
-		assert.Contains(t, string(second), "\"b\": 2")
-		assert.NotContains(t, string(second), "\"a\": 1")
-	})
-
-	t.Run("seeds config when file does not define it", func(t *testing.T) {
-		t.Parallel()
-		out, err := UpsertManagedConfig([]byte("# only comments\n"), map[string]any{"a": 1})
-		require.NoError(t, err)
-		assert.Contains(t, string(out), "config = {}")
-		got, err := Decode(Source{Src: out})
-		require.NoError(t, err)
-		assert.Equal(t, 1, got["a"])
-	})
-
-	t.Run("stray begin marker in user content is not mistaken for the section", func(t *testing.T) {
-		t.Parallel()
-		// A user comment line that happens to be exactly the begin
-		// marker must not anchor the managed section: Rune's own block
-		// (always appended last) is the section, and the user's note
-		// must survive repeated upserts.
-		user := "config = {\"a\": 1}\n" + ManagedBegin + "\n# trailing user note\n"
-		first, err := UpsertManagedConfig([]byte(user), map[string]any{"b": 2})
-		require.NoError(t, err)
-		second, err := UpsertManagedConfig(first, map[string]any{"c": 3})
-		require.NoError(t, err)
-		s := string(second)
-		assert.Contains(t, s, "# trailing user note", "user note must not be eaten")
-		// UpsertManagedConfig replaces (does not accumulate) the block,
-		// so only the latest cfg is present.
-		assert.Contains(t, s, "\"c\": 3")
-		assert.NotContains(t, s, "\"b\": 2")
-		got, err := Decode(Source{Src: second})
-		require.NoError(t, err)
-		assert.Equal(t, 1, got["a"])
-		assert.Equal(t, 3, got["c"])
-		// The user's stray marker line survives as inert content.
-		assert.Equal(t, 2, strings.Count(s, ManagedBegin),
-			"the stray user marker and Rune's real marker both remain")
-	})
-}
-
-func TestWriteManagedConfigFileAtomic(t *testing.T) {
-	t.Parallel()
-
-	t.Run("missing path creates seeded file", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		path := filepath.Join(dir, "config.star")
-		require.NoError(t, WriteManagedConfigFileAtomic(path,
-			map[string]any{"env": map[string]any{"GOROOT": "/go"}}))
-		data, err := os.ReadFile(path)
-		require.NoError(t, err)
-		assert.Contains(t, string(data), "config = {}")
-		got, err := Decode(Source{Src: data})
-		require.NoError(t, err)
-		env := got["env"].(map[string]any)
-		assert.Equal(t, "/go", env["GOROOT"])
-	})
-
-	t.Run("preserves user comments and helpers", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		path := filepath.Join(dir, "config.star")
-		user := "# my config\n" +
-			"def merge(a, b):\n    return a\n\n" +
-			"config = {\"editor\": {\"mode\": \"exo\"}}\n"
-		require.NoError(t, os.WriteFile(path, []byte(user), 0o644))
-
-		require.NoError(t, WriteManagedConfigFileAtomic(path,
-			map[string]any{"env": map[string]any{"GOROOT": "/go"}}))
-
-		data, err := os.ReadFile(path)
-		require.NoError(t, err)
-		s := string(data)
-		assert.Contains(t, s, "# my config")
-		assert.Contains(t, s, "def merge(a, b):")
-		assert.Equal(t, 1, strings.Count(s, ManagedBegin))
-
-		got, err := Decode(Source{Src: data})
-		require.NoError(t, err)
-		editor := got["editor"].(map[string]any)
-		assert.Equal(t, "exo", editor["mode"])
-		env := got["env"].(map[string]any)
-		assert.Equal(t, "/go", env["GOROOT"])
-	})
-
-	t.Run("accumulates across calls, Rune wins", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		path := filepath.Join(dir, "config.star")
-		require.NoError(t, os.WriteFile(path, []byte("config = {}\n"), 0o644))
-
-		require.NoError(t, WriteManagedConfigFileAtomic(path,
-			map[string]any{"env": map[string]any{"GOROOT": "/1/go"}}))
-		require.NoError(t, WriteManagedConfigFileAtomic(path,
-			map[string]any{"settings": map[string]any{"indent": 4}}))
-		require.NoError(t, WriteManagedConfigFileAtomic(path,
-			map[string]any{"env": map[string]any{"GOROOT": "/2/go"}}))
-
-		data, err := os.ReadFile(path)
-		require.NoError(t, err)
-		assert.Equal(t, 1, strings.Count(string(data), ManagedBegin))
-
-		got, err := Decode(Source{Src: data})
-		require.NoError(t, err)
-		env := got["env"].(map[string]any)
-		assert.Equal(t, "/2/go", env["GOROOT"])
-		settings := got["settings"].(map[string]any)
-		assert.Equal(t, 4, settings["indent"])
 	})
 }

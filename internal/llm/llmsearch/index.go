@@ -83,6 +83,10 @@ type IndexConfig struct {
 	Notify   browserapi.Notifications
 	Schedule func(func()) bool
 	Options  Options
+	// Delay is how long the index waits when opened before it reads DB
+	// and scans the workspace, so that workspaces opened together need
+	// not do either together. A search or Reindex has it read DB at once.
+	Delay time.Duration
 }
 
 // Status describes an Index.
@@ -190,6 +194,10 @@ type Index struct {
 	updated chan struct{}
 	wake    chan struct{}
 	done    chan struct{}
+	// due is closed once the index is to be read without waiting for
+	// IndexConfig.Delay any longer.
+	due     chan struct{}
+	dueOnce sync.Once
 }
 
 var _ io.Closer = (*Index)(nil)
@@ -208,6 +216,7 @@ func newIndex(svc *Service, cfg IndexConfig) *Index {
 		updated: make(chan struct{}),
 		wake:    make(chan struct{}, 1),
 		done:    make(chan struct{}),
+		due:     make(chan struct{}),
 	}
 }
 
@@ -219,7 +228,10 @@ type job struct {
 
 func (i *Index) run() {
 	defer close(i.done)
-	i.loadErr = i.open()
+	i.loadErr = i.await()
+	if i.loadErr == nil {
+		i.loadErr = i.open()
+	}
 	close(i.loaded)
 	if i.loadErr != nil {
 		if i.ctx.Err() == nil {
@@ -249,6 +261,25 @@ func (i *Index) run() {
 			return
 		}
 	}
+}
+
+// await waits out IndexConfig.Delay, or less once the index is needed. It
+// fails once the index is closed.
+func (i *Index) await() error {
+	timer := time.NewTimer(i.cfg.Delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-i.due:
+	case <-i.ctx.Done():
+		return i.ctx.Err()
+	}
+	return nil
+}
+
+// hurry has the index read without waiting for IndexConfig.Delay.
+func (i *Index) hurry() {
+	i.dueOnce.Do(func() { close(i.due) })
 }
 
 func (i *Index) open() error {
@@ -547,6 +578,7 @@ func (i *Index) Reindex() error {
 	if i.closed {
 		return errClosed
 	}
+	i.hurry()
 	i.full, i.reset = true, true
 	i.nudgeLocked()
 	return nil
@@ -581,11 +613,18 @@ func (i *Index) Status() Status {
 // Close stops the indexer and closes the index; the storage is left open.
 // It is safe to call more than once.
 func (i *Index) Close() error {
+	i.shutdown()
+	return nil
+}
+
+// shutdown stops the indexer and closes the index, reporting whether
+// this call closed it.
+func (i *Index) shutdown() bool {
 	i.mu.Lock()
 	if i.closed {
 		i.mu.Unlock()
 		<-i.done
-		return nil
+		return false
 	}
 	i.closed = true
 	if i.idle != nil {
@@ -595,7 +634,17 @@ func (i *Index) Close() error {
 	i.cancel()
 	<-i.done
 	i.svc.unregister(i)
-	return nil
+	return true
+}
+
+// Remove closes the index and deletes what it persisted: Service.Search
+// answers ErrNoIndex for its workspace from then on. Once the index is
+// closed, Remove leaves the storage alone and fails.
+func (i *Index) Remove(ctx context.Context) error {
+	if !i.shutdown() {
+		return errClosed
+	}
+	return dropIndex(ctx, i.cfg.DB)
 }
 
 // search answers req: by meaning too when req.Meaning, the index has the
@@ -604,6 +653,7 @@ func (i *Index) Close() error {
 func (i *Index) search(
 	ctx context.Context, req searchapi.SemanticRequest,
 ) ([]searchapi.SemanticResult, searchapi.SemanticStatus, error) {
+	i.hurry()
 	select {
 	case <-i.loaded:
 	case <-ctx.Done():

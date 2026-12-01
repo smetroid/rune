@@ -226,9 +226,13 @@ config = {
     },
     "search": {
         # Off, `searchregex` reads every file instead of using its index.
-        # Independent of semantic indexing and workspace.symboldb.
+        # Independent of semantic and symbol indexing.
         "regex_enabled":       True,
-        # Build the semantic index for `search` and `searchsemantic`.
+        # Index the workspace symbols: the definitions `searchfunc`,
+        # `searchvar` and `searchtype` list, and the qualified names `lsp`
+        # commands and the agent look up. Off, those parse every file.
+        "symbols_enabled":     True,
+        # Build the semantic index `searchsemantic` searches.
         # Off by default; independent of regexp indexing. Meaning search
         # needs llama-server and the model below, which `searchsemantic`
         # offers to install on first use. Restart Rune after changing.
@@ -414,7 +418,7 @@ config = {
         # values scroll faster; fractional deltas from high-resolution devices
         # such as trackpads are accumulated so smooth scrolling is scaled too.
         "scroll_multiplier":    3,
-        # Pick a theme by name; see the `guitheme` command for the full list.
+        # Pick a theme by name; see the `guithemecolors` command for the full list.
         "default_theme":        "romero",
         # Enables or disables transparent-window rendering, effectively
         # enabling or disabling the guiopacity command.
@@ -432,9 +436,10 @@ config = {
         # Image shown as the window icon on Linux and as the Dock and
         # Cmd-Tab icon on macOS while Rune runs: a GIF, JPEG, PNG or WebP
         # file, ideally square and at least 256 pixels wide. ~ and $VARS
-        # expand. `runectl screenshot` reloads it.
+        # expand. A save applies it; `configreload` and `runectl screenshot`
+        # also read the file again.
         # "app_icon":           "~/.config/rune/icon.png",
-        # Themes available to `default_theme` and the `guitheme` command.
+        # Themes available to `default_theme` and the `guithemecolors` command.
         "themes":               GUI_THEMES,
         # Remap physical keys before they reach the editor (GUI only). Both
         # sides use the same syntax as command key bindings (see the
@@ -681,6 +686,9 @@ config = {
             "number":               attr(fg = "red"),
             "constant.builtin":     attr(fg = "default"),
             "comment":              attr(fg = "blue"),
+            "tag":                  attr(fg = "cyan"),
+            "tag.delimiter":        attr(fg = "default"),
+            "attribute":            attr(fg = "cyan"),
             "markup.heading":       attr(fg = "yellow", flags = "bold"),
             "markup.raw":           attr(fg = "magenta"),
             "markup.raw.delimiter": attr(fg = "yellow"),
@@ -753,6 +761,13 @@ config = {
             "background_attr":         attr(bg = "gray"),
             # Error color used for status-bar messages.
             "foreground_error_attr":   attr(fg = "yellow"),
+            # The focused editor's bar while more than one window is open:
+            # "layout", "background_attr" and "foreground_error_attr" laid
+            # over the keys above, to match browser.window_manager's
+            # focus_background_attr.
+            # "focus": {
+            #     "background_attr": attr(bg = "#262b38"),
+            # },
         },
         # aux_bar configures the vertical bar shown to the left of file tabs.
         "aux_bar": {
@@ -991,6 +1006,51 @@ config = {
             "focus_frame_attr":      attr(fg = "silver", bg = "default"),
             "frame_charset":         GUI_FRAME_CHARSET,
             "focus_frame_charset":   GUI_FRAME_CHARSET,
+            # Optional floating-only overrides leave tiled frames untouched.
+            # Missing slots inherit frame_charset / focus_frame_charset,
+            # respectively; focused floats never inherit the normal override.
+            # An empty table keeps the override present with inherited slots.
+            # An explicitly empty graphics URI clears that slot.
+            # "floating_frame_charset": {"graphics": {
+            #     "verticalright": "file:///path/to/float-shadow-right.png",
+            # }},
+            # "focus_floating_frame_charset": {"graphics": {
+            #     "verticalright": "file:///path/to/float-shadow-right.png",
+            # }},
+            # Fill each window's cells left at the default background, its
+            # frame's included while frame_attr and focus_frame_attr keep bg
+            # "default": "background_attr" every window's, and
+            # "focus_background_attr" the focused window's while more than
+            # one is open. With frame charsets of spaces, the frame is
+            # padding and the focused background alone marks focus. fg
+            # replaces the default foreground, for light backgrounds. What a
+            # focus key leaves out inherits the normal key.
+            # Without focus_background_attr and focus_background_graphics,
+            # the focused window takes the GUI theme's "focus_background"
+            # colour, when it has one; {} turns that off.
+            # "background_attr":       attr(bg = "default"),
+            # "focus_background_attr": attr(bg = "#1b1f2a"),
+            # GUI images drawn under each window's text and cell backgrounds:
+            # a 9-slice with the frame slot names and "center". Corners take
+            # one cell, edges are one cell thick, and "center" covers the
+            # interior. "fit" is "fill" (the default) or "tile". Missing focus
+            # slots inherit background_graphics, and an empty URI clears one.
+            # Where a slice isn't drawn, the background_attr colour shows.
+            # "background_graphics": {
+            #     "center": "file:///path/to/panel-center.png",
+            #     "fit":    "fill",
+            # },
+            # "focus_background_graphics": {
+            #     "topleft":          "file:///path/to/focused-topleft.png",
+            #     "topright":         "file:///path/to/focused-topright.png",
+            #     "bottomleft":       "file:///path/to/focused-bottomleft.png",
+            #     "bottomright":      "file:///path/to/focused-bottomright.png",
+            #     "horizontaltop":    "file:///path/to/focused-top.png",
+            #     "horizontalbottom": "file:///path/to/focused-bottom.png",
+            #     "verticalleft":     "file:///path/to/focused-left.png",
+            #     "verticalright":    "file:///path/to/focused-right.png",
+            #     "center":           "file:///path/to/focused-center.png",
+            # },
             "scroll_bar_attr":       attr(fg = "blue", bg = "default"),
             # The scroll bar's "top_char" draws its first cell and
             # "bottom_char" its last, when it spans two cells or more,
@@ -1021,6 +1081,13 @@ config = {
                 "middle_char":       "▐",
                 "hover_middle_char": "█",
             },
+            # The focused window's scroll bar while more than one window is
+            # open. Keys and graphics slots it leaves out inherit
+            # scroll_bar_charset.
+            # "focus_scroll_bar_charset": {
+            #     "middle_char": "▐",
+            #     "graphics":    {"middle_char": "file:///path/to/focused-middle.png"},
+            # },
             # Solid bar drawn over floating windows' top frame line.
             # Dragging the bar moves the window, dragging edges resizes
             # it, double-clicking it maximizes the window, and the close
@@ -1030,27 +1097,37 @@ config = {
             # A "graphics" table in window_bar_charset names an image for
             # "left", the bar's first cell, "right", its last, and
             # "horizontal", every cell between. Focused and unfocused
-            # windows share them:
+            # windows share them unless focus_window_bar_charset is set:
             #
             #     "graphics": {
             #         "mode":       "replace",
             #         "left":       "file:///path/to/bar-left.png",
             #         "horizontal": "file:///path/to/bar-middle.png",
             #         "right":      "file:///path/to/bar-right.png",
+            #         "corner_width": 1,
             #         "outset":     {"top": 0, "bottom": 0, "sides": 0, "inward": 0, "horizontal_top": 0},
             #     },
             #
             # With "mode" "replace", the icon and title sit on the frame's
-            # background; with "overlay", on the bar's colors. "outset"
-            # stretches the left and right images "top" rows up, "bottom"
-            # rows down, "sides" cells outward and "inward" cells inward,
-            # and the horizontal images "horizontal_top" rows up.
+            # background; with "overlay", on the bar's colors.
+            # "corner_width" is how many cells of the bar the left and
+            # right images cover, as the window's top corners, in place of
+            # the horizontal images. "outset" stretches the left and right
+            # images "top" rows up, "bottom" rows down, "sides" cells
+            # outward and "inward" cells inward, and the horizontal images
+            # "horizontal_top" rows up.
             "window_bar":            True,
             "window_bar_charset":    {
                 "left":       "█",
                 "horizontal": "█",
                 "right":      "█",
             },
+            # Optional focused header; missing slots inherit window_bar_charset.
+            # "focus_window_bar_charset": {"graphics": {
+            #     "left":       "file:///path/to/lavender-left.png",
+            #     "horizontal": "file:///path/to/lavender-middle.png",
+            #     "right":      "file:///path/to/lavender-right.png",
+            # }},
             "close_icon":            "",
             "close_icon_attr":       attr(fg = "red"),
         },
@@ -1074,24 +1151,27 @@ config = {
         "hover_tab_attr":          attr(),
         # A "tab_images" table names images drawn under each tab: "focus"
         # for the tabs shown in a window, falling back to "non_focus" for
-        # the others. A tab not in focus is drawn over "hover" while the
-        # pointer is on it and over "pressed" while a press on it is held,
-        # as a tab activates when the button is released over it. "pressed"
-        # falls back to "hover" and "hover" to "non_focus". Each names a
-        # "left" image for the tab's first cell, a "right" one for its last
-        # and a "middle" one for every cell between. "outset" stretches the
-        # left and right images "sides" cells outward:
+        # the others, and "focus_window" for the tab of the window in
+        # focus, falling back to "focus". A tab not in focus is drawn over
+        # "hover" while the pointer is on it and over "pressed" while a
+        # press on it is held, as a tab activates when the button is
+        # released over it. "pressed" falls back to "hover" and "hover" to
+        # "non_focus". Each names a "left" image for the tab's first cell,
+        # a "right" one for its last and a "middle" one for every cell
+        # between. "outset" stretches the left and right images "sides"
+        # cells outward:
         #
         #     "tab_images": {
-        #         "focus":     {
+        #         "focus":        {
         #             "left":   "file:///path/to/tab-left.png",
         #             "middle": "file:///path/to/tab-middle.png",
         #             "right":  "file:///path/to/tab-right.png",
         #         },
-        #         "non_focus": {...},
-        #         "hover":     {...},
-        #         "pressed":   {...},
-        #         "outset":    {"sides": 0},
+        #         "focus_window": {...},
+        #         "non_focus":    {...},
+        #         "hover":        {...},
+        #         "pressed":      {...},
+        #         "outset":       {"sides": 0},
         #     },
         #
         # A "focus_tab_highlight_graphics" table names images for the
@@ -1151,10 +1231,20 @@ config = {
         # "hover", and "hover" falls back to "idle". "outset" stretches
         # every image "top" rows up and "bottom" rows down, and the left
         # and right images "sides" cells outward.
+        #
+        # "field_attr" styles where the answers to a prompt's questions
+        # are typed, "focus_field_attr" the one the keys go to, and
+        # "placeholder_attr" the hint an empty one shows. The fields are
+        # framed in the window_manager's "frame_charset" and "frame_attr",
+        # the one the keys go to in its "focus_frame_charset" and
+        # "focus_frame_attr".
         "prompt": {
             "text_attr":       attr(bg = "gray", flag = "bold"),
             "highlight_attr":  attr(bg = "red", flag = "bold"),
             "background_attr": attr(fg = "default", bg = "default"),
+            "field_attr":       attr(fg = "default", bg = "default"),
+            "focus_field_attr": attr(fg = "default", bg = "default", flag = "bold"),
+            "placeholder_attr": attr(fg = "gray", bg = "default"),
         },
     },
     # Workspace configuration. This configuration is never reloaded.
@@ -1171,11 +1261,28 @@ config = {
         # Automatically restore the previous session's files, terminals, and
         # window layout.
         "auto_restore": True,
-        # Index workspace symbols for faster lookups.
-        "symboldb":     True,
-        # Precedence: wallpaper_image, then wallpaper_image_ascii, then
-        # wallpaper_ascii. The first non-empty one is shown; when all three
-        # are "" the built-in Rune logo is.
+        # Precedence: wallpaper_shader, then wallpaper_image, then
+        # wallpaper_image_ascii, then wallpaper_ascii. The first non-empty one
+        # is shown; when all four are "" the built-in Rune logo is.
+        # wallpaper_shader is a Kage shader the GUI draws over the whole
+        # window: a built-in (gradient, noise, plasma, blaze or inferno) or a
+        # .kage file. The terminal UI shows the next wallpaper instead. It
+        # animates, looping over duration, when the shader declares Frame or
+        # Progress and animate is True.
+        # under_frame runs the shader on the frame cells as well.
+        # The shader reads the picture of wallpaper_image as imageSrc0, and
+        # the PNGs images maps imageSrc0 to imageSrc3 to, each at its own
+        # size, to lay out as it chooses.
+        "wallpaper_shader": { # this takes a built-in name or .kage file path string, or the following object
+            "shader":      "",
+            "fps":         30,
+            "duration":    "10s",
+            "animate":     True,
+            "under_frame": True,
+            # "seed":   0,  # or "random": sets the Seed uniform
+            # "uniforms": {"Tint": "blue"},  # numbers, lists or colours
+            # "images": {"imageSrc1": "~/Pictures/paper.png"},
+        },
         "wallpaper_image": { # this takes a file path string, or the following object
             "path":   "",
             "width":  "60%", # or number of cells
@@ -1193,13 +1300,26 @@ config = {
         # wallpaper, the built-in logo included.
         "wallpaper_attr":               attr(fg = "blue", bg = "default"),
         "wallpaper_background_attr":    attr(bg = "default"),
+        # The wallpaper of the focused window while more than one is open,
+        # with the same forms and precedence as the keys above. Without a
+        # focus_ picture, art or text, it shows the picture, art or text
+        # above; the attributes and density characters left out inherit
+        # theirs. With no focus_ key set, it is the wallpaper above.
+        # "focus_wallpaper_shader":             "",
+        # "focus_wallpaper_image":              "",
+        # "focus_wallpaper_image_ascii":        "",
+        # "focus_wallpaper_ascii":              "",
+        # "focus_wallpaper_density_characters": " ▓▓▓▓",
+        # "focus_wallpaper_attr":               attr(fg = "silver", bg = "default"),
+        # "focus_wallpaper_background_attr":    attr(bg = "default"),
         # Character drawn on the bottom row of the workspace tab bar to
         # highlight the workspace currently in focus.
         "focus_tab_highlight_char":  "",
         # "tab_images", "focus_tab_highlight_graphics" and "tab_sounds" name
         # images and sounds for the workspace tab bar, as their browser
-        # counterparts do; "focus" is the workspace in focus. The bar takes
-        # its colours from browser.*_tab_attr, browser.hover_tab_attr and
+        # counterparts do; "focus_window", falling back to "focus", is the
+        # workspace in focus. The bar takes its colours from
+        # browser.*_tab_attr, browser.hover_tab_attr and
         # browser.focus_tab_highlight_attr. Every workspace shares it, so a
         # workspace's own config does not style it.
         "tab_sounds": {
@@ -1243,7 +1363,9 @@ config = {
         # frame_charset are not drawn while it is on.
         "progress_bar": True,
         # A "graphics" table names an image for each of the five keys. The
-        # images are not tinted with the notification's level:
+        # images are not tinted with the notification's level, but in
+        # "overlay" mode the clear pixels each one closes in, away from the
+        # notification's edge, take the level's color:
         #
         #     "graphics": {
         #         "mode":        "overlay",
@@ -1415,31 +1537,25 @@ config = {
         # nf-fa-arrow_down, as in tutorials.
         "more_below":      "\uf063",
         "more_below_attr": attr(fg = "default", bg = "default"),
-        # The line between the programs and the preview, and the text that
-        # stands in for them when there is nothing to show.
-        "divider_attr":     attr(fg = "gray"),
+        # The text that stands in for the programs and the preview when
+        # there is nothing to show.
         "placeholder_attr": attr(fg = "gray"),
-        # Glyphs joining the divider into the inbox window's frame: "top"
-        # and "bottom" are the joins, colored as the frame; "vertical_top",
-        # "vertical" and "vertical_bottom" are drawn under the top join,
-        # between, and over the bottom join, colored by "divider_attr".
-        # Missing vertical, vertical image and mode inherit the window
-        # frame's verticalleft; missing vertical_top and vertical_bottom
-        # inherit vertical. Under a window bar, there is no top join and
-        # the divider starts with vertical.
-        "divider_charset": {
-            "top":    "🭽",
-            "bottom": "🭼",
-            # Optional GUI images, with missing joins taking the frame's
-            # horizontaltop and horizontalbottom images:
-            # "graphics": {
-            #     "top":      "file:///divider-top.png",
-            #     "vertical": "file:///divider-tile.png",
-            #     "bottom":   "file:///divider-bottom.png",
-            #     "mode":     "overlay",  # or "replace"
-            #     "outset":   {"left": 0, "right": 0, "inward": 0},
-            # },
-        },
+        # Fills the program list, which the preview beside it stands apart
+        # from by keeping the window's background. Its colors replace the
+        # default colors of what is drawn there. Left unset, the background
+        # is a shade of the theme's background toward its foreground:
+        #
+        #     "sidebar_attr": attr(bg = "#262626"),
+        #
+        # The cells around that fill left in the window's background: "top"
+        # under the window bar, "left" and "bottom" inside the frame, and
+        # "right" between the program list and the preview. The GUI draws
+        # the list half a cell lower, so at 0 the fill stands half a cell
+        # below the window bar and half a cell above the frame's bottom
+        # line, and the frame's left column is about as wide. A cell is
+        # about twice as tall as it is wide, so a column on the right looks
+        # as wide again.
+        "sidebar_margin": {"top": 0, "left": 0, "bottom": 0, "right": 1},
         # An "images" table names images drawn under each program, in place
         # of the backgrounds of "selected_attr" and "hover_attr", in the
         # shape of browser.prompt.images: "selected" for the selected
@@ -1477,6 +1593,15 @@ config = {
         #         "empty":  "file:///path/to/progress-empty.png",
         #         "right":  "file:///path/to/progress-right.png",
         #     },
+        #
+        # "focus" lays any of the style keys above over them while the
+        # inbox window is in focus and more than one window is open, to
+        # match browser.window_manager's focus_background_attr:
+        #
+        #     "focus": {
+        #         "sidebar_attr": attr(bg = "#2a2a2a"),
+        #         "images":       {"selected": {"middle": "file:///path/to/focused-entry.png"}},
+        #     },
     },
 }
 
@@ -1505,7 +1630,6 @@ if tui:
         "<c-x><c-p>":     "searchfile",
         "<c-x><c-\\>":    "searchtext",
         "<c-x><enter>":   "terminalneworsplit",
-        "gf":             "editfileoncursor",
         "<c-x>1":         "workspacefocus 1",
         "<c-x>2":         "workspacefocus 2",
         "<c-x>3":         "workspacefocus 3",
@@ -1600,7 +1724,7 @@ if tui:
                 "<c-x><c-p>":     "searchfile",
                 "<c-x><c-\\\\>": "searchtext",
                 "<c-x><enter>":   "terminalneworsplit",
-                "gf":             "editfileoncursor",
+                "<c-x>f":         "editfileoncursor",
                 "<c-x>1":         "workspacefocus 1",
                 "<c-x>2":         "workspacefocus 2",
                 "<c-x>3":         "workspacefocus 3",
@@ -1656,6 +1780,8 @@ if tui:
                 "text_attr":       attr(fg = "default", bg = "#1e1e1e"),
                 "highlight_attr":  attr(fg = "#c6c6c6", bg = "default", flag = "reverse"),
                 "background_attr": attr(fg = "default", bg = "#1e1e1e"),
+                "field_attr":       attr(fg = "default", bg = "#262626"),
+                "focus_field_attr": attr(fg = "#c6c6c6", bg = "#303030"),
             },
         },
         "workspace": {
@@ -1669,10 +1795,9 @@ if tui:
             "frame_charset":   TUI_FRAME_CHARSET,
         },
         "program_status": {
-            "divider_charset": {
-                "top":    "┬",
-                "bottom": "┴",
-            },
+            # The theme's colours are not known here: a step up from the
+            # #1e1e1e background.
+            "sidebar_attr": attr(bg = "#262626"),
         },
         "terminal": {
             "attr":                  attr(fg = "default", bg = "#1e1e1e"),

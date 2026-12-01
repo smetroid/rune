@@ -29,6 +29,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/handler"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/browser"
+	"unstable.build/rune/internal/ide/defsearch"
 	"unstable.build/rune/internal/ide/idehistory"
 	"unstable.build/rune/internal/ide/idetask"
 	"unstable.build/rune/internal/ide/regexsearch"
@@ -37,8 +38,11 @@ import (
 )
 
 const (
-	yesOpt = "    Yes    "
-	noOpt  = "    No    "
+	yesOpt       = "    Yes    "
+	noOpt        = "    No    "
+	cancelOpt    = "    Cancel    "
+	detachOpt    = "    Detach    "
+	terminateOpt = "    Terminate    "
 )
 
 var yesNoKeyCombs = []term.KeyComb{{Ch: 'y'}, {Ch: 'n'}}
@@ -46,6 +50,8 @@ var yesNoKeyCombs = []term.KeyComb{{Ch: 'y'}, {Ch: 'n'}}
 // noYesKeyCombs keeps the same option letters for prompts that list the
 // safe option first: bindings select options by position.
 var noYesKeyCombs = []term.KeyComb{{Ch: 'n'}, {Ch: 'y'}}
+
+var cancelDetachTerminateKeyCombs = []term.KeyComb{{Ch: 'c'}, {Ch: 'd'}, {Ch: 't'}}
 
 func (h *workspaceManagerHandler) openRestorePrompt(
 	ex *ex,
@@ -118,9 +124,9 @@ func (h *openRestorePromptHandler) OnClose() error {
 }
 
 func (h *workspaceManagerHandler) openReopenSessionPrompt(
-	ex *ex, targets []idehistory.SessionWorkspace,
+	ex *ex, targets []idehistory.SessionWorkspace, focused workspaceapi.URI,
 ) {
-	promptHandler := &reopenSessionPromptHandler{wm: h, targets: targets}
+	promptHandler := &reopenSessionPromptHandler{wm: h, targets: targets, focused: focused}
 	promptHandler.promptWindow = ex.comp.Prompt(
 		h.reopenSessionPromptMessage(targets),
 		[]string{yesOpt, noOpt},
@@ -145,6 +151,9 @@ type reopenSessionPromptHandler struct {
 	wm           *workspaceManagerHandler
 	promptWindow browser.Window
 	targets      []idehistory.SessionWorkspace
+	// focused is the workspace focused in the previous session, which
+	// may be open already.
+	focused workspaceapi.URI
 }
 
 func (h *reopenSessionPromptHandler) OnSelect(idx int, option string) {
@@ -152,7 +161,7 @@ func (h *reopenSessionPromptHandler) OnSelect(idx int, option string) {
 		_ = h.promptWindow.Close()
 	}
 	if option == yesOpt {
-		h.wm.reopenSessionWorkspaces(h.targets)
+		h.wm.reopenSessionWorkspaces(h.targets, h.focused)
 		return
 	}
 	// Overwrite the declined snapshot with what is actually open, so the
@@ -164,10 +173,20 @@ func (h *reopenSessionPromptHandler) OnClose() error {
 	return nil
 }
 
-func (h *workspaceManagerHandler) openConfirmExitPrompt(ex *ex, hasDirtyFilesOpen bool) {
+func (h *workspaceManagerHandler) openConfirmExitPrompt(
+	ex *ex, hasDirtyFilesOpen bool, runningTerminals int,
+) {
 
 	promptText := "Are you sure you want to **exit**?"
 
+	switch {
+	case runningTerminals == 1:
+		promptText = "A detached terminal is running a program, " +
+			"which exiting ends. " + promptText
+	case runningTerminals > 1:
+		promptText = fmt.Sprintf("%d detached terminals are running programs, "+
+			"which exiting ends. ", runningTerminals) + promptText
+	}
 	if hasDirtyFilesOpen {
 		promptText = "There are open files with changes pending to be written. " +
 			promptText
@@ -373,6 +392,47 @@ func (h *closeDirtyTabsPrompt) OnClose() error {
 	return nil
 }
 
+// openTerminalClosePrompt asks message, and closes the tabs and windows
+// that show views by then, detaching or terminating their terminals as
+// the user chooses. Cancelling closes nothing.
+func (ex *ex) openTerminalClosePrompt(message string, views []*asyncVTE) {
+	promptHandler := &terminalClosePrompt{ex: ex, views: views}
+	promptHandler.promptWindow = ex.comp.Prompt(
+		message,
+		[]string{cancelOpt, detachOpt, terminateOpt},
+		cancelDetachTerminateKeyCombs,
+		promptHandler,
+	)
+}
+
+type terminalClosePrompt struct {
+	ex           *ex
+	views        []*asyncVTE
+	promptWindow browser.Window
+}
+
+func (h *terminalClosePrompt) OnSelect(_ int, option string) {
+	if h.promptWindow != nil {
+		_ = h.promptWindow.Close()
+	}
+	var mode vteCloseMode
+	switch option {
+	case detachOpt:
+		mode = vteCloseDetach
+	case terminateOpt:
+		mode = vteCloseDelete
+	default:
+		return
+	}
+	for _, av := range h.views {
+		h.ex.removeView(av, mode)
+	}
+}
+
+func (h *terminalClosePrompt) OnClose() error {
+	return nil
+}
+
 type fileChangedPrompt struct {
 	ex     *ex
 	uri    workspaceapi.URI
@@ -500,8 +560,9 @@ func (e *ex) openReplaceTaskPrompt(t idetask.Task) error {
 }
 
 // ShowFallbackPrompt satisfies text.FallbackPrompter. It is invoked when a
-// command was dispatched but no handler is registered for it (e.g. the
-// providing extension is not installed).
+// command was dispatched but no handler is registered for it: it offers
+// to install the extension that provides it, unless it is installed, as
+// it then failed to register it.
 func (e *ex) ShowFallbackPrompt(_ context.Context, command string, _ ...string) {
 	// The home/empty workspace deliberately starts no extensions, so the
 	// commands they provide are never registered there. Tell the user to
@@ -512,16 +573,35 @@ func (e *ex) ShowFallbackPrompt(_ context.Context, command string, _ ...string) 
 			command)
 		return
 	}
-	switch command {
-	case "agent", "?":
-		e.openInstallExtensionPrompt("rune-agent",
-			"This command requires the **rune-agent** extension. "+
-				"Do you want to install it now?")
-	case "searchfile", "searchtext", "searchast":
-		e.openInstallExtensionPrompt("fuzzy-search",
-			"This command requires the **fuzzy-search** extension. "+
-				"Do you want to install it now?")
+	p, ok := commandProvider(command)
+	if !ok {
+		return
 	}
+	if e.extensions.installed(p.id) {
+		_, _ = e.notifications.Notify(browserapi.LevelError,
+			"%q needs the %s extension, which is installed but not running: "+
+				"see `extensions status` in the console.", command, p.id)
+		return
+	}
+	e.openInstallExtensionPrompt(p.pkg, fmt.Sprintf(
+		"This command requires the **%s** extension. Do you want to install it now?", p.pkg))
+}
+
+// extensionPackage is an extension and the package that installs it.
+type extensionPackage struct {
+	id, pkg string
+}
+
+// commandProvider returns the extension that provides cmd, for the
+// commands whose fallback offers to install it.
+func commandProvider(cmd string) (extensionPackage, bool) {
+	switch cmd {
+	case "agent", "?":
+		return extensionPackage{id: "rune-agent", pkg: "rune-agent"}, true
+	case "searchfile", "searchtext", "searchast":
+		return extensionPackage{id: "fuzzy_search", pkg: "fuzzy-search"}, true
+	}
+	return extensionPackage{}, false
 }
 
 // markHome flags this ex as the home/empty workspace and routes every
@@ -532,9 +612,10 @@ func (e *ex) ShowFallbackPrompt(_ context.Context, command string, _ ...string) 
 func (e *ex) markHome() {
 	e.home = true
 	for _, cmd := range []string{
-		"chateffort", "chatmaxtokens", "chatskill", "chatmodel",
+		"chateffort", "chatspeed", "chatmaxtokens", "chatskill", "chatmodel",
 		"chatclear", "chatcompact", "chatfork", "chatexport", "chatlog",
 		semanticsearch.Name, regexsearch.Name,
+		defsearch.FuncName, defsearch.VarName, defsearch.TypeName,
 	} {
 		e.config.CommandFallbacks[cmd] = e
 	}

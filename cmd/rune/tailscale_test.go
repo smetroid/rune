@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -33,8 +34,10 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"unstable.build/rune/internal/runenet"
 	"unstable.build/rune/internal/tailnet"
 	"unstable.build/rune/internal/tailnet/tailnettest"
+	"unstable.build/rune/internal/term/vte"
 	"unstable.build/rune/internal/workspace"
 	"unstable.build/rune/internal/workspace/workspacerune"
 )
@@ -76,11 +79,28 @@ func TestTailscaleNet(t *testing.T) {
 	laptop := tn.Join(t, "laptop")
 
 	dataDir := t.TempDir()
-	served := newTailscaleNet(tailnetClient(t, workstation), dataDir, "", &servedPackages{})
+	served := newTailscaleNet(tailnetClient(t, workstation), dataDir, "", vte.DefaultConfig(),
+		&servedPackages{})
 	t.Cleanup(func() { _ = served.Close() })
 	require.NoError(t, served.serve())
 	require.NoError(t, served.serve(), "serving again is a no-op")
-	opener := newTailscaleNet(tailnetClient(t, laptop), t.TempDir(), "", &servedPackages{})
+	opener := newTailscaleNet(tailnetClient(t, laptop), t.TempDir(), "", vte.DefaultConfig(),
+		&servedPackages{})
+
+	// Nothing tells whether a machine serves until the tailnet connects
+	// the two, which can take longer than a probe waits: Rune then leaves
+	// the machine out for longer than the test waits.
+	workspacePort := netip.AddrPortFrom(workstation.Addr, runenet.DefaultPort).String()
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		conn, err := laptop.Dial(ctx, "tcp", workspacePort)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	}, tailnettest.Timeout, 100*time.Millisecond, "the laptop never reached the workstation")
 
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hi"), 0o600))

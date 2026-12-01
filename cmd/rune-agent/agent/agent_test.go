@@ -43,6 +43,7 @@ import (
 	"unstable.build/rune/cmd/rune-agent/agent/toolpolicy"
 	"unstable.build/rune/cmd/rune-agent/dialogue/dialoguemanager"
 	"unstable.build/rune/internal/llm/anthropic"
+	"unstable.build/rune/internal/llm/openai"
 )
 
 func TestAgentRun(t *testing.T) {
@@ -731,6 +732,57 @@ func TestAgentRun_FSMutatorBatchRunsSequentially(t *testing.T) {
 			"second tool must start after the mutator finished; mutEnd=%v otherStart=%v", mutEnd, otherStart)
 	})
 
+	for _, tt := range []struct {
+		name       string
+		needsOrder bool
+	}{
+		{"batch with a mutator reports each result as soon as it finishes", true},
+		{"batch without a mutator reports each result as soon as it finishes", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			release := make(chan struct{})
+			var released atomic.Bool
+			fast := &mockTool{name: "tool_fast", needsOrder: tt.needsOrder, result: ToolResult{Content: "fast"}}
+			slow := &mockTool{name: "tool_slow"}
+			slow.executeFn = func(context.Context, string) ToolResult {
+				select {
+				case <-release:
+					released.Store(true)
+				case <-time.After(5 * time.Second):
+				}
+				return ToolResult{Content: "slow"}
+			}
+
+			svc := &mockService{responses: []mockResponse{
+				twoToolCallResponse("tool_fast", "tool_slow"),
+				stopResponse("done"),
+			}}
+			ag := NewAgent(svc, NewRegistry(fast, slow), noSkills(), newMockStore(), NoMemory(), Config{SystemPrompt: "test"})
+
+			ctx := context.Background()
+			it := ag.Run(ctx, "d", "go")
+			var results []Event
+			for {
+				ev, ok := it.Next(ctx)
+				if !ok {
+					break
+				}
+				if ev.Type != EventToolResult {
+					continue
+				}
+				results = append(results, ev)
+				if ev.ToolCallID == "c1" {
+					close(release)
+				}
+			}
+
+			require.Len(t, results, 2)
+			assert.Equal(t, "c1", results[0].ToolCallID)
+			assert.True(t, released.Load(),
+				"the fast tool's result must be reported while the slow tool is still running")
+		})
+	}
+
 	t.Run("batch without a mutator runs in parallel", func(t *testing.T) {
 		var mu sync.Mutex
 		var aStart, aEnd, bStart, bEnd time.Time
@@ -1113,7 +1165,7 @@ func TestCompactDialoguePlumbsMaxOutputTokens(t *testing.T) {
 }
 
 func TestSummarizeMaxOutputTokens(t *testing.T) {
-	capped := llmapi.ModelEntry{Provider: anthropic.LLMProvider, Name: anthropic.ClaudeSonnet4Dot5}
+	capped := llmapi.ModelEntry{Provider: anthropic.LLMProvider, Name: anthropic.ClaudeOpus4Dot5}
 	uncapped := llmapi.ModelEntry{Provider: "llamacpp", Name: "local"}
 
 	tests := []struct {
@@ -1124,8 +1176,8 @@ func TestSummarizeMaxOutputTokens(t *testing.T) {
 	}{
 		{"no override falls back to the default", 0, capped, defaultSummarizeMaxTokens},
 		{"default clamped to the ceiling", 0, llmapi.ModelEntry{
-			Provider: anthropic.LLMProvider, Name: anthropic.ClaudeHaiku3,
-		}, 4096},
+			Provider: openai.LLMProvider, Name: openai.GPT4o,
+		}, 16384},
 		{"override under the ceiling is respected", 50_000, capped, 50_000},
 		{"override above the ceiling is clamped", 128_000, capped, 64_000},
 		{"override kept when the ceiling is unknown", 128_000, uncapped, 128_000},
@@ -1675,10 +1727,19 @@ func TestAutoDiagnostics(t *testing.T) {
 	t.Run("unsupported-language apply_patch disables auto-diagnostics for that language for the session", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
+			file    string
 			diagErr string
 		}{
-			{"not supported yet", "error: diagnostic: python language LSP is not supported yet"},
-			{"server not running", "error: diagnostic: no language server: server python not running"},
+			{"not supported yet", "/workspace/main.py",
+				"error: diagnostic: python language LSP is not supported yet"},
+			{"server not running", "/workspace/main.py",
+				"error: diagnostic: no language server: server python not running"},
+			{"shared server not running", "/workspace/main.c",
+				"error: diagnostic: rpc error: code = Unknown desc = no language server: server ccpp not running"},
+			{"server rejects pull diagnostics", "/workspace/main.c",
+				"error: diagnostic: rpc error: code = Unknown desc = method not found"},
+			{"server rejects pull diagnostics capitalized", "/workspace/main.rs",
+				"error: diagnostic: rpc error: code = Unknown desc = Method not found"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				svc := &mockService{
@@ -1692,7 +1753,7 @@ func TestAutoDiagnostics(t *testing.T) {
 					name: "apply_patch",
 					result: ToolResult{
 						Content:      "applied 1/1 operations successfully",
-						TouchedFiles: []string{"/workspace/main.py"},
+						TouchedFiles: []string{tc.file},
 					},
 				}
 				diagTool := &mockTool{
@@ -5047,7 +5108,7 @@ func TestAutoCompactPlumbsMaxOutputTokens(t *testing.T) {
 		SystemPrompt: "test system prompt",
 		Model: llmapi.ModelEntry{
 			Provider:      "anthropic",
-			Name:          "claude-sonnet-4-5",
+			Name:          "claude-haiku-4-5",
 			ContextWindow: 1000,
 		},
 	})
@@ -5099,7 +5160,7 @@ func TestAutoCompactUsesDefaultMaxOutputTokens(t *testing.T) {
 		SystemPrompt: "test system prompt",
 		Model: llmapi.ModelEntry{
 			Provider:      "anthropic",
-			Name:          "claude-sonnet-4-5",
+			Name:          "claude-haiku-4-5",
 			ContextWindow: 1000,
 		},
 	})
@@ -5220,7 +5281,7 @@ func TestSummarizeEmptySummaryReturnsError(t *testing.T) {
 }
 
 func TestSummarizeTruncatedSummaryError(t *testing.T) {
-	sonnet := llmapi.ModelEntry{Provider: anthropic.LLMProvider, Name: anthropic.ClaudeSonnet4Dot5}
+	capped := llmapi.ModelEntry{Provider: anthropic.LLMProvider, Name: anthropic.ClaudeOpus4Dot5}
 	tests := []struct {
 		name      string
 		model     llmapi.ModelEntry
@@ -5235,14 +5296,14 @@ func TestSummarizeTruncatedSummaryError(t *testing.T) {
 		},
 		{
 			name:      "budget below the model ceiling",
-			model:     sonnet,
+			model:     capped,
 			budget:    32768,
 			want:      "summary truncated at the 32768-token output budget",
 			wantRaise: true,
 		},
 		{
 			name:   "budget at the model ceiling",
-			model:  sonnet,
+			model:  capped,
 			budget: 64000,
 			want:   "summary truncated at the 64000-token output budget; compact with a model that allows longer output",
 		},
@@ -5383,6 +5444,38 @@ func TestCleanSummary(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := cleanSummary(tt.raw)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestAgentSpeed(t *testing.T) {
+	tests := []struct {
+		name  string
+		speed llmapi.Speed
+	}{
+		{"fast reaches every request", llmapi.SpeedFast},
+		{"unset sends no speed", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &mockService{
+				responses: []mockResponse{
+					toolCallResponse("my_tool", "{}", "c1"),
+					stopResponse("done"),
+				},
+			}
+			ag := NewAgent(svc, NewRegistry(&mockTool{
+				name:   "my_tool",
+				result: ToolResult{Content: "ok"},
+			}), noSkills(), newMockStore(), NoMemory(),
+				Config{SystemPrompt: "sys"})
+			ag.SetSpeed(tt.speed)
+			assert.Equal(t, tt.speed, ag.Speed())
+
+			collectEvents(t, ag.Run(context.Background(), "d", "go"))
+			require.Equal(t, 2, svc.getCallCount())
+			assert.Equal(t, tt.speed, svc.requests[0].Speed)
+			assert.Equal(t, tt.speed, svc.requests[1].Speed)
 		})
 	}
 }

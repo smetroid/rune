@@ -15,8 +15,9 @@ parts without requiring you to understand every Rune subsystem first. It finds
 projects, performs the project-specific setup needed by its language server,
 requests LSP initialization, and registers Python-specific commands. It is a Go
 program, but it supports Python. The
-[Rust](https://github.com/unstablebuild/rune/tree/main/cmd/extension_rust) and
-[Zig](https://github.com/unstablebuild/rune/tree/main/cmd/extension_zig)
+[Rust](https://github.com/unstablebuild/rune/tree/main/cmd/extension_rust),
+[Zig](https://github.com/unstablebuild/rune/tree/main/cmd/extension_zig), and
+[C/C++](https://github.com/unstablebuild/rune/tree/main/cmd/extension_ccpp)
 extensions work the same way: the language an extension is written in does not
 have to be the language it supports.
 
@@ -79,8 +80,9 @@ There are two layers to that syntax support:
   imports, aliases, methods, visibility, and re-exports. Read the existing
   [Go](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/golang.go),
   [Rust](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/rust.go),
+  [Zig](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/zig.go),
   and
-  [Zig](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/zig.go)
+  [C/C++](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/ccpp.go)
   specifications before writing yours.
 
 The extension is responsible for the parts that depend on a real workspace and
@@ -94,8 +96,9 @@ its tools:
   [Go](https://github.com/unstablebuild/rune/blob/main/cmd/extension_go/extension.go#L170-L177),
   [Python](https://github.com/unstablebuild/rune/blob/main/cmd/extension_python/extension.go#L170-L187),
   [Rust](https://github.com/unstablebuild/rune/blob/main/cmd/extension_rust/extension.go#L210-L217),
+  [Zig](https://github.com/unstablebuild/rune/blob/main/cmd/extension_zig/extension.go#L169-L181),
   and
-  [Zig](https://github.com/unstablebuild/rune/blob/main/cmd/extension_zig/extension.go#L169-L181).
+  [C/C++](https://github.com/unstablebuild/rune/blob/main/cmd/extension_ccpp/extension.go#L195-L233).
 - **Find and prepare projects.** A workspace may contain several independent
   projects. The extension decides which files mark a project root, associates
   opened source files with the nearest root, and prepares that project's
@@ -377,9 +380,10 @@ The complete parameter builders for
 [Go](https://github.com/unstablebuild/rune/blob/main/cmd/extension_go/initialize.go#L47-L208),
 [Python](https://github.com/unstablebuild/rune/blob/main/cmd/extension_python/initialize.go#L48-L217),
 [Rust](https://github.com/unstablebuild/rune/blob/main/cmd/extension_rust/initialize.go#L26-L253),
+[Zig](https://github.com/unstablebuild/rune/blob/main/cmd/extension_zig/initialize.go#L45-L209),
 and
-[Zig](https://github.com/unstablebuild/rune/blob/main/cmd/extension_zig/initialize.go#L45-L209)
-show how four different servers are configured.
+[C/C++](https://github.com/unstablebuild/rune/blob/main/cmd/extension_ccpp/initialize.go#L64-L219)
+show how five different servers are configured.
 
 An initialization request has three important parts.
 
@@ -437,8 +441,9 @@ committed project under `internal/ide/idelsp/testdata/`. The existing
 [Go](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/go_test.go),
 [Python](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/py_test.go),
 [Rust](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/rs_test.go),
+[Zig](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/zig_test.go),
 and
-[Zig](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/zig_test.go)
+[C/C++](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/c_test.go)
 suites are the pattern to follow. These are end-to-end tests behind the `e2e`
 build tag, not mocked protocol tests.
 
@@ -457,6 +462,7 @@ Your installed language package must contain:
 | `lib/indents.scm` | Structural indentation. |
 | `lib/folds.scm` | Foldable regions. |
 | `lib/locals.scm` | Definitions, references, scopes, and local symbols. |
+| `lib/injections.scm` | Regions written in another language, such as `<script>` and `<style>` blocks. Optional. |
 
 Some grammars already publish useful queries. Others need queries from a project
 such as nvim-treesitter or custom queries written for Rune. Python's package
@@ -468,7 +474,10 @@ The exact files copied into the package are visible in the
 [Python Makefile](https://github.com/unstablebuild/rune-language-python/blob/main/Makefile#L99-L113).
 
 The most important file for indexing is `locals.scm`. It labels syntax nodes
-with captures such as:
+with captures such as the following; the `local.definition.*` captures also
+feed the definitions the [symbol index](../languages/symbol-index.md) lists
+for `searchfunc`, `searchvar` and `searchtype`, so every installed language
+gets them:
 
 ```scheme
 @local.definition.function
@@ -489,6 +498,31 @@ and
 [Zig](https://github.com/unstablebuild/rune-language-zig/blob/main/tree-sitter-zig/queries/locals.scm#L1-L96)
 queries are practical references.
 
+`injections.scm` is only needed by languages that embed others, such as
+HTML, Svelte, Vue, or Markdown. Each region it marks with
+`@injection.content` is parsed, highlighted, folded and indented with the
+package of the language it names, which is installed the way opening a file
+in that language installs it; a declined package leaves the region to the
+host. The language comes from `(#set! injection.language "x")`
+or from the text of an `@injection.language` capture; a name that is a file
+extension, such as `ts`, resolves the way a filename with that extension
+would. `#offset!` trims the region. Only the standard predicates (`#eq?`,
+`#match?`, `#any-of?` and their negations) are evaluated: a pattern that
+uses any other predicate, such as nvim-treesitter's `#lua-match?` or
+`#gsub!`, is disabled. The language template refuses to package a query
+containing one; when an upstream file needs them, commit a hand-written
+replacement with the same patterns and `#match?` predicates under
+`queries/<lang>/`, the way
+[`queries/html_tags/injections.scm`](https://github.com/unstablebuild/rune-language-template/blob/main/queries/html_tags/injections.scm)
+replaces the upstream file every HTML-like grammar inherits. Each content
+node is one region; `injection.combined` and `injection.include-children`
+are not supported. Inside a region, indentation follows nvim-treesitter:
+the region's own `indents.scm` runs on top of the indentation of the line
+holding the region's first token, and the host's `indents.scm` is not
+consulted. A region whose language ships no `indents.scm`, such as
+`comment` or `markdown_inline`, or whose package was declined, is indented
+by the host.
+
 Rune looks up syntax assets by language ID. The native library must also export
 the grammar symbol Rune expects, usually `tree_sitter_<languageID>`. Renaming a
 shared library does not change that exported symbol. If the grammar's identifier
@@ -503,14 +537,22 @@ entry in
 Add the corresponding Rune-core syntax suite at
 `internal/ide/syntax/syntaxtest/<file-id>_test.go`. Commit a package-shaped
 fixture directory containing the real native parser and the real
-`highlights.scm`, `indents.scm`, `folds.scm`, and `locals.scm` files. The suite
-must load those assets through Rune and run them against representative source,
-including incomplete code. Follow the existing
+`highlights.scm`, `indents.scm`, `folds.scm`, `locals.scm` and, when the
+language embeds others, `injections.scm` files. The suite must load those
+assets through Rune and run them against representative source, including
+incomplete code. Every committed `injections.scm` is also compiled against its
+fixture grammar by a test in the `treesitter` package, which fails on any
+pattern Rune would disable. Follow the existing
 [Go](https://github.com/unstablebuild/rune/blob/main/internal/ide/syntax/syntaxtest/go_test.go),
 [Python](https://github.com/unstablebuild/rune/blob/main/internal/ide/syntax/syntaxtest/py_test.go),
 [Rust](https://github.com/unstablebuild/rune/blob/main/internal/ide/syntax/syntaxtest/rs_test.go),
+[Zig](https://github.com/unstablebuild/rune/blob/main/internal/ide/syntax/syntaxtest/zig_test.go),
+[C](https://github.com/unstablebuild/rune/blob/main/internal/ide/syntax/syntaxtest/c_test.go),
+[C++](https://github.com/unstablebuild/rune/blob/main/internal/ide/syntax/syntaxtest/cpp_test.go)
+and, for embedded languages,
+[Svelte](https://github.com/unstablebuild/rune/blob/main/internal/ide/syntax/syntaxtest/svelte_test.go)
 and
-[Zig](https://github.com/unstablebuild/rune/blob/main/internal/ide/syntax/syntaxtest/zig_test.go)
+[Markdown](https://github.com/unstablebuild/rune/blob/main/internal/ide/syntax/syntaxtest/md_test.go)
 suites. A test that mocks captures or reads different query files from the ones
 you package does not satisfy this requirement.
 
@@ -531,7 +573,7 @@ inside Rune core. Copy the existing spec closest to your language's module
 system, rename it, and replace its queries and callbacks. Then add it to the
 [`registry`](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/registry.go#L26-L39).
 
-Choose examples by semantics, not syntax:
+Examples:
 
 - [Go](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/golang.go#L26-L59)
   is useful for package clauses, import aliases, exported-name rules for
@@ -549,6 +591,14 @@ Choose examples by semantics, not syntax:
   demonstrates one language served by several specs (TypeScript, TSX, and
   JavaScript), namespace and `require` imports, and re-exports from `index.*`
   files.
+- [C/C++](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/ccpp.go#L34-L101)
+  demonstrates two specs sharing one language server, file-stem qualifiers
+  for a language without packages (C), and namespace-derived packages with
+  `ns::name` and `Type::method` qualified references (C++).
+- [Svelte](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/svelte.go)
+  demonstrates a host language: a spec with no queries of its own whose
+  `Injected` list names the specs that read the regions its grammar's
+  `injections.scm` marks as another language.
 
 Add focused fixtures while writing the spec. Test imports with and without
 aliases, two symbols with the same name, nested modules, private declarations,
@@ -565,11 +615,16 @@ parser, the packaged syntax queries, and the real resolver specification. The
 [Python](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/py_test.go),
 [Rust](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/rs_test.go),
 [Zig](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/zig_test.go),
+[TypeScript](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/ts_test.go),
+[C](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/c_test.go),
+[C++](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/cpp_test.go)
 and
-[TypeScript](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/ts_test.go)
+[Svelte](https://github.com/unstablebuild/rune/blob/main/internal/ide/idelsp/symbolresolve/svelte_test.go)
 suites show the required structure. A passing language-server test does not
 replace this suite because Rune's indexer resolves these names independently of
-the language server.
+the language server. A host language's suite must additionally cover a
+region whose grammar is not installed and a host package without an
+`injections.scm`, both of which must extract nothing rather than fail.
 
 ## 7. Add debugging and language-specific commands
 
@@ -598,8 +653,10 @@ and the language's real syntax assets. Follow the
 [Go](https://github.com/unstablebuild/rune/blob/main/internal/ide/console/ideconsole/debugshell/go_test.go),
 [Python](https://github.com/unstablebuild/rune/blob/main/internal/ide/console/ideconsole/debugshell/py_test.go),
 [Rust](https://github.com/unstablebuild/rune/blob/main/internal/ide/console/ideconsole/debugshell/rs_test.go),
+[Zig](https://github.com/unstablebuild/rune/blob/main/internal/ide/console/ideconsole/debugshell/zig_test.go),
+[C](https://github.com/unstablebuild/rune/blob/main/internal/ide/console/ideconsole/debugshell/c_test.go),
 and
-[Zig](https://github.com/unstablebuild/rune/blob/main/internal/ide/console/ideconsole/debugshell/zig_test.go)
+[C++](https://github.com/unstablebuild/rune/blob/main/internal/ide/console/ideconsole/debugshell/cpp_test.go)
 suites. These tests belong behind the `e2e` build tag because they launch real
 tools and speak the Debug Adapter Protocol through Rune's production path.
 
@@ -737,7 +794,11 @@ The filename token normally follows the source suffix used by the existing
 suite. Go uses `go_test.go`, Python uses `py_test.go`, Rust uses `rs_test.go`, and
 Zig uses `zig_test.go`. This token is not always the runtime language ID. For
 example, `py_test.go` still initializes the server with `langID: "python"`, and
-`rs_test.go` uses `langID: "rust"`.
+`rs_test.go` uses `langID: "rust"`. One server can also stand behind several
+suffixes: C and C++ share `clangd` under `langID: "ccpp"`, so the language-server
+suite is the single `c_test.go` opening `.c`, `.cpp`, and `.h` files, while the
+syntax, indexer, and debugger layers, which are per-grammar and per-adapter
+registration, keep separate `c_test.go` and `cpp_test.go` suites.
 
 Each suite protects a different boundary:
 

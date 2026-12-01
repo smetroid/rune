@@ -31,7 +31,6 @@ import (
 
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/handler"
-	"github.com/unstablebuild/rune-go-sdk/handler/inputbox"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/rune-go-sdk/tui"
@@ -157,10 +156,12 @@ type Component struct {
 	// boxGraphics draws the images of the compose box frame. It is nil
 	// until the frame names one.
 	boxGraphics *tcomponent.FrameGraphics
-	loadingBox  loadingFrame
-	input       Input
-	height      int
-	width       int
+	// boxMasks paints the inside of the lines of boxGraphics' images.
+	boxMasks   tcomponent.FrameMasks
+	loadingBox loadingFrame
+	input      Input
+	height     int
+	width      int
 
 	// layout: the viewport is split vertically between the messages region
 	// (top, full width) and the compose box (bottom, horizontally centered
@@ -181,7 +182,15 @@ type Component struct {
 	barState StatusBarState
 	// shadedBar wraps the status bar so a configured effect can run
 	// over it for as long as a turn does.
-	shadedBar shadedBar
+	shadedBar *shadedBar
+	// otherBar is the status bar of the style not drawn while
+	// ComponentConfig.Focus has one of its own, which is nil when that
+	// style disables it, and otherShaded the effect over it. They swap
+	// with statusBar and shadedBar as the chat takes and loses the focus.
+	otherBar    *StatusBar
+	otherShaded *shadedBar
+	// focused is whether the chat is drawn with ComponentConfig.Focus.
+	focused bool
 	// nextKey allocates draft-local attachment keys. It only ever
 	// advances, so removing a chip never hands its key to a later
 	// attachment and re-targets a stale inline link.
@@ -213,6 +222,11 @@ type Component struct {
 	// tool call tracking via Turn
 	currentTurn *Turn
 	turnNode    *component.ListNode
+	// heldChildren are the events nested under a tool call that no turn
+	// shows yet, by the ID of that call. A sub-agent's events reach the
+	// chat on another goroutine than the call that runs it, so they can
+	// overtake it.
+	heldChildren map[string][]MessageEvent
 
 	// reasoning visibility toggle
 	reasoningVisible    bool                 // true = reasoning shown (default true)
@@ -233,13 +247,21 @@ type Component struct {
 	activePromptNode *component.ListNode
 	promptBodyNode   *component.ListNode // optional markdown body above prompt
 	promptResult     chan<- []string
-	// prompt text input state (active when user selects a RequiresInput option)
-	promptInput     *inputbox.Handler   // text input box for feedback
-	promptInputNode *component.ListNode // node in messages list for the input box
-	promptInputMode bool                // true when text input is active
-	promptLabel     string              // label of the selected RequiresInput option
+	// prompt text input state (active when user selects a RequiresInput
+	// option), typed into the compose input
+	promptInputMode bool   // true when text input is active
+	promptLabel     string // label of the selected RequiresInput option
+	// promptAnswer is what the user typed for the option promptAnswerOf
+	// labels before going back to the options, given back if they pick
+	// it again.
+	promptAnswer   Draft
+	promptAnswerOf string
 	// free-form prompt state (active when prompt has zero options)
 	freeInputPrompt bool // true when the active prompt uses the main inputbox for free-form text
+	// stash holds what the compose input and the queue showed before a
+	// prompt answered in the compose input took them over, given back
+	// once the prompt goes; nil while no prompt took them.
+	stash *composeStash
 
 	// task progress tracking
 	progressNode *component.ListNode
@@ -320,13 +342,7 @@ func (c *Component) Init(cfg ComponentConfig) {
 
 	c.input = c.newInputBackend(cfg)
 	c.box = handler.NewFrame(c.input)
-	c.box.SetAttr(cfg.InputBox.FrameAttr)
-	if cfg.InputBackgroundColor != term.ColorDefault {
-		c.box.Bg = cfg.InputBackgroundColor
-	}
-	if cfg.InputBox.FrameCharSet != (component.FrameCharSet{}) {
-		c.box.FrameCharSet = cfg.InputBox.FrameCharSet
-	}
+	c.applyBoxStyle()
 	c.loadingBox.root = &framedBox{c: c}
 	c.boxArea.C = &c.loadingBox
 
@@ -336,59 +352,136 @@ func (c *Component) Init(cfg ComponentConfig) {
 
 	// The interrupter only reaches the Component once Handler wraps it,
 	// which is where the bar starts repainting.
-	c.installStatusBar(cfg.StatusBar)
+	c.shadedBar, c.otherShaded = new(shadedBar), new(shadedBar)
+	c.installStatusBars()
 }
 
-// installStatusBar makes the status bar the one cfg configures, showing
-// barState, or none when cfg disables it. The bar it replaces must be
+// installStatusBars makes the status bars those c.cfg configures, for the
+// style focused selects, showing barState. The bars they replace must be
 // closed already.
-func (c *Component) installStatusBar(cfg StatusBarConfig) {
-	c.statusBar = nil
-	c.barArea.C = nil
-	if !cfg.Enabled {
-		return
+func (c *Component) installStatusBars() {
+	c.statusBar = c.newStatusBar(c.cfg.StatusBar, c.shadedBar)
+	c.otherBar = nil
+	focus := c.focusStatusBar()
+	if focus != nil {
+		c.otherBar = c.newStatusBar(*focus, c.otherShaded)
 	}
-	c.statusBar = NewStatusBar(cfg, nil)
-	state := c.barState
-	c.statusBar.SetState(func(s *StatusBarState) { *s = state })
-	c.shadedBar.configure(c.statusBar, cfg)
-	c.barArea.C = &c.shadedBar
+	c.barArea.C = nil
+	if c.focused && focus != nil {
+		c.swapStatusBars()
+	} else if c.statusBar != nil {
+		c.barArea.C = c.shadedBar
+	}
 }
 
-// SetStatusBarConfig replaces the status bar with the one cfg configures,
-// or removes it when cfg disables it, and lays the dialogue out again. The
-// new bar reports what the old one did: a running turn keeps its elapsed
-// time, and the effect cfg names runs over it.
-func (c *Component) SetStatusBarConfig(cfg StatusBarConfig) {
+// newStatusBar returns the status bar cfg configures, showing barState,
+// with shaded configured to run cfg's effect over it, or nil when cfg
+// disables it.
+func (c *Component) newStatusBar(cfg StatusBarConfig, shaded *shadedBar) *StatusBar {
+	if !cfg.Enabled {
+		return nil
+	}
+	bar := NewStatusBar(cfg, nil)
+	state := c.barState
+	bar.SetState(func(s *StatusBarState) { *s = state })
+	shaded.configure(bar, cfg)
+	return bar
+}
+
+// focusStatusBar returns the status bar of the focus style, or nil when
+// it keeps the chat's.
+func (c *Component) focusStatusBar() *StatusBarConfig {
+	if c.cfg.Focus == nil || c.cfg.Focus.StatusBar == nil {
+		return nil
+	}
+	cfg := *c.cfg.Focus.StatusBar
+	if cfg.Storage == nil {
+		cfg.Storage = c.cfg.StatusBar.Storage
+	}
+	return &cfg
+}
+
+// swapStatusBars draws the status bar of the other style.
+func (c *Component) swapStatusBars() {
+	c.statusBar, c.otherBar = c.otherBar, c.statusBar
+	c.shadedBar, c.otherShaded = c.otherShaded, c.shadedBar
+	c.barArea.C = nil
 	if c.statusBar != nil {
-		c.shadedBar.setRunning(false, c.interrupter)
-		if err := c.statusBar.Close(); err != nil {
-			slog.Warn("dialoguetui: close the replaced status bar", "error", err)
+		c.barArea.C = c.shadedBar
+	}
+}
+
+// startStatusBars hands the status bars the interrupter that repaints
+// them.
+func (c *Component) startStatusBars(interrupter term.Interrupter) {
+	for _, bar := range []*StatusBar{c.statusBar, c.otherBar} {
+		if bar != nil {
+			bar.start(interrupter)
 		}
 	}
-	c.cfg.StatusBar = cfg
-	c.installStatusBar(cfg)
+}
+
+// closeStatusBars stops the effect over the status bar drawn and closes
+// the status bars.
+func (c *Component) closeStatusBars() error {
 	if c.statusBar != nil {
-		c.statusBar.start(c.interrupter)
+		c.shadedBar.setRunning(false, c.interrupter)
 	}
+	var errs []error
+	for _, bar := range []*StatusBar{c.statusBar, c.otherBar} {
+		if bar != nil {
+			errs = append(errs, bar.Close())
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// reinstallStatusBars replaces the status bars with those c.cfg
+// configures, and lays the dialogue out again. The new bars report what
+// the old ones did.
+func (c *Component) reinstallStatusBars() {
+	if err := c.closeStatusBars(); err != nil {
+		slog.Warn("dialoguetui: close the replaced status bar", "error", err)
+	}
+	c.installStatusBars()
+	c.startStatusBars(c.interrupter)
 	c.relayout()
 	if c.statusBar != nil {
 		c.shadedBar.setRunning(c.barState.Active, c.interrupter)
 	}
 }
 
+// SetStatusBarConfig replaces the status bar with the one cfg configures,
+// or removes it when cfg disables it, and lays the dialogue out again. The
+// new bar reports what the old one did: a running turn keeps its elapsed
+// time, and the effect cfg names runs over it. The focus style's bar
+// stays drawn while the chat has the focus.
+func (c *Component) SetStatusBarConfig(cfg StatusBarConfig) {
+	c.cfg.StatusBar = cfg
+	c.reinstallStatusBars()
+}
+
+// SetFocusStyle draws the chat with focus while its window holds the
+// focus, from the next Draw on, or with its own look when focus is nil.
+// The frame of focus draws the images it names as SetInputBoxFrameCharSet
+// last loaded them, and fetches the others.
+func (c *Component) SetFocusStyle(focus *ChatStyle) {
+	c.cfg.Focus = focus
+	c.focused = c.focused && focus != nil
+	c.reinstallStatusBars()
+	c.applyBoxStyle()
+}
+
 // SetInputBoxFrameCharSet draws the compose box frame with cs from the
 // next Draw on, or with component.FrameCharSetDefault when cs is zero.
 // The frame draws images, by URI, without fetching them, and fetches any
-// other image cs names again.
+// other image cs names again. The focus style's frame stays drawn while
+// the chat has the focus.
 func (c *Component) SetInputBoxFrameCharSet(
 	cs component.FrameCharSet, images map[string]image.Image,
 ) {
 	c.cfg.InputBox.FrameCharSet = cs
-	if cs == (component.FrameCharSet{}) {
-		cs = component.FrameCharSetDefault()
-	}
-	c.box.FrameCharSet = cs
+	c.applyBoxStyle()
 	if c.boxGraphics != nil {
 		c.boxGraphics.Reload(images)
 	}
@@ -398,16 +491,76 @@ func (c *Component) SetInputBoxFrameCharSet(
 // box with bg, from the next Draw on. A bg of term.ColorDefault fills the
 // frame with frame's background and leaves the input at the terminal
 // default. The prompt feedback inputboxes opened from then on are drawn
-// with content.
+// with content. The focus style's colours stay drawn while the chat has
+// the focus.
 func (c *Component) SetInputBoxColors(frame, content term.Attributes, bg term.Color) {
 	c.cfg.InputBox.FrameAttr = frame
 	c.cfg.InputBox.ContentAttr = content
 	c.cfg.InputBackgroundColor = bg
-	c.box.SetAttr(frame)
-	if bg != term.ColorDefault {
-		c.box.Bg = bg
+	c.applyBoxStyle()
+}
+
+// style returns the look the chat is drawn with: that of
+// ComponentConfig.Focus while focused.
+func (c *Component) style() ChatStyle {
+	if c.focused {
+		return *c.cfg.Focus
 	}
-	c.input.SetDefaultAttributes(term.Attributes{Bg: bg})
+	return ChatStyle{
+		FrameCharSet:         c.cfg.InputBox.FrameCharSet,
+		FrameAttr:            c.cfg.InputBox.FrameAttr,
+		ContentAttr:          c.cfg.InputBox.ContentAttr,
+		InputBackgroundColor: c.cfg.InputBackgroundColor,
+		BackgroundColor:      c.cfg.BackgroundColor,
+	}
+}
+
+// applyBoxStyle draws the compose box with the frame and colours of the
+// style the chat is drawn with.
+func (c *Component) applyBoxStyle() {
+	s := c.style()
+	cs := s.FrameCharSet
+	if cs == (component.FrameCharSet{}) {
+		cs = component.FrameCharSetDefault()
+	}
+	c.box.FrameCharSet = cs
+	c.box.SetAttr(boxFrameAttr(s, !cs.Graphics.Empty()))
+	c.input.SetDefaultAttributes(term.Attributes{Bg: s.InputBackgroundColor})
+}
+
+// boxFrameAttr returns the attributes of the cells of the compose box
+// frame in style s. A frame of runes takes the input's background, which
+// fills the box with it. A frame of images keeps the background under it
+// unless its own attributes name one: a cell has a single background,
+// which shows on both sides of a line drawn through it, so the side
+// outside the box shows the chat around it and framedBox paints the side
+// inside in the input's background.
+func boxFrameAttr(s ChatStyle, images bool) term.Attributes {
+	attr := s.FrameAttr
+	switch {
+	case images && attr.Bg == term.ColorDefault:
+		attr.Attrs |= term.AttrKeepBackground
+	case !images && s.InputBackgroundColor != term.ColorDefault:
+		attr.Bg = s.InputBackgroundColor
+	}
+	return attr
+}
+
+// setFocused draws the chat with ComponentConfig.Focus, or without it,
+// from now on.
+func (c *Component) setFocused(focused bool) {
+	c.focused = focused
+	if c.focusStatusBar() != nil {
+		if c.statusBar != nil {
+			c.shadedBar.setRunning(false, c.interrupter)
+		}
+		c.swapStatusBars()
+		if c.statusBar != nil {
+			c.shadedBar.setRunning(c.barState.Active, c.interrupter)
+		}
+	}
+	c.applyBoxStyle()
+	c.relayout()
 }
 
 // frameGraphics returns what draws the images of the compose box frame,
@@ -436,9 +589,41 @@ func (b *framedBox) Resize(width, height int) {
 
 func (b *framedBox) Draw(w term.Writer) {
 	b.c.box.Draw(w)
-	if g := b.c.frameGraphics(); g != nil {
-		g.Draw(w, &b.c.box.Frame, b.width, b.height)
+	g := b.c.frameGraphics()
+	if g == nil {
+		return
 	}
+	if bg := b.c.style().InputBackgroundColor; bg != term.ColorDefault {
+		w = &tcomponent.FrameInsideWriter{
+			Writer: w, Area: image.Rect(0, 0, b.width, b.height),
+			Inside: bg, Masks: &b.c.boxMasks,
+		}
+	}
+	g.Draw(w, &b.c.box.Frame, b.width, b.height)
+}
+
+// backgroundSwapWriter writes the cells written to it with the background
+// from in to instead, which is how the transcript, built with the chat's
+// background, takes that of its focus style.
+type backgroundSwapWriter struct {
+	term.Writer
+	from, to term.Color
+}
+
+func (w *backgroundSwapWriter) SetCell(pos term.Coordinates, c term.Cell) {
+	// Those cells show some other background than theirs.
+	if c.Bg == w.from && c.Attrs&(term.AttrKeepBackground|term.AttrReverse) == 0 {
+		c.Bg = w.to
+	}
+	w.Writer.SetCell(pos, c)
+}
+
+func (w *backgroundSwapWriter) UnionAttributes(pos term.Coordinates, attr term.Attributes) {
+	// A default background leaves the cell's in a union.
+	if attr.Bg == w.from && w.from != term.ColorDefault {
+		attr.Bg = w.to
+	}
+	w.Writer.UnionAttributes(pos, attr)
 }
 
 func (c *Component) newInputBackend(cfg ComponentConfig) Input {
@@ -472,17 +657,25 @@ func (c *Component) newInputBackend(cfg ComponentConfig) Input {
 
 // Draw satisfies tui.Component.
 func (c *Component) Draw(w term.Writer) {
+	focused, _ := term.WindowFocusFromContext(w.Context())
+	if focused = focused && c.cfg.Focus != nil; focused != c.focused {
+		c.setFocused(focused)
+	}
 	if c.messagesContentHeight() != c.layoutMsgH {
 		c.relayout()
 	} else {
 		c.layoutIfDirty()
 	}
 
-	if c.cfg.BackgroundColor != 0 {
-		bg := term.NewCell(0, 0, term.Attributes{Bg: c.cfg.BackgroundColor})
+	bg := c.style().BackgroundColor
+	if bg != c.cfg.BackgroundColor {
+		w = &backgroundSwapWriter{Writer: w, from: c.cfg.BackgroundColor, to: bg}
+	}
+	if bg != term.ColorDefault {
+		fill := term.NewCell(0, 0, term.Attributes{Bg: bg})
 		for y := range c.height {
 			for x := range c.width {
-				w.SetCell(term.Coordinates{X: x, Y: y}, bg)
+				w.SetCell(term.Coordinates{X: x, Y: y}, fill)
 			}
 		}
 	}
@@ -504,6 +697,17 @@ func (c *Component) Draw(w term.Writer) {
 	c.boxArea.Draw(&vw)
 	if c.statusBar != nil {
 		c.barArea.Draw(&vw)
+		if bg != term.ColorDefault && c.barHeight() > 0 {
+			// The renderer moves the bar half a cell down, which leaves
+			// the top of its row showing the writer's default background
+			// rather than the chat's.
+			vw.DrawImage(term.Image{
+				Fill: true, FillColor: bg,
+				Pos:   term.Coordinates{Y: c.height - c.barHeight()},
+				Width: c.width, Height: 1,
+				Layer: term.ImageLayerBelowBackground,
+			})
+		}
 	}
 }
 
@@ -992,6 +1196,10 @@ func (c *Component) AddQueuedMessage(msg string) {
 			StringConfig: c.cfg.QueuedMessageStringConfig,
 		})
 	strComp = component.NewSpan(strComp, c.cfg.QueuedMessageSpanConfig)
+	if c.stash != nil {
+		c.stash.queued = append(c.stash.queued, strComp)
+		return
+	}
 	node := new(component.ListNode)
 	*node = c.messages.PushBack(strComp)
 	c.queuedNodes = append(c.queuedNodes, node)
@@ -1001,6 +1209,12 @@ func (c *Component) AddQueuedMessage(msg string) {
 // RemoveLastQueuedMessage removes the most recently added queued message
 // from the display. Called when the user recalls a queued message for editing.
 func (c *Component) RemoveLastQueuedMessage() {
+	if c.stash != nil {
+		if n := len(c.stash.queued); n > 0 {
+			c.stash.queued = c.stash.queued[:n-1]
+		}
+		return
+	}
 	if len(c.queuedNodes) == 0 {
 		return
 	}
@@ -1015,6 +1229,13 @@ func (c *Component) RemoveLastQueuedMessage() {
 // from pending to sent by replacing its visual component. Called when
 // the agent finishes and the queued message is injected.
 func (c *Component) PromoteFirstQueuedMessage() {
+	if c.stash != nil {
+		if len(c.stash.queued) > 0 {
+			c.clearProgress()
+			c.stash.queued = c.stash.queued[1:]
+		}
+		return
+	}
 	if len(c.queuedNodes) == 0 {
 		return
 	}
@@ -1032,7 +1253,11 @@ func (c *Component) PromoteFirstQueuedMessage() {
 
 // QueueLen returns the number of queued follow-up messages.
 func (c *Component) QueueLen() int {
-	return len(c.queuedNodes)
+	n := len(c.queuedNodes)
+	if c.stash != nil {
+		n += len(c.stash.queued)
+	}
+	return n
 }
 
 // AddSendMessageMarkdown adds a sent message rendered as markdown.
@@ -2038,9 +2263,14 @@ func (c *Component) Reset() {
 
 // ApplyEvent shows ev as the Handler of c shows the events sent to it.
 // It reports false, changing nothing, for the events only a Handler acts
-// on: prompts, prompt dismissals, busy and command events. The caller
-// must hold the lock that guards c.
+// on: prompts, prompt dismissals, busy and command events. An event
+// nested under a tool call that is not shown yet is shown once that call
+// is, and not at all if it never is. The caller must hold the lock that
+// guards c.
 func (c *Component) ApplyEvent(ev MessageEvent) bool {
+	if c.holdChild(ev) {
+		return true
+	}
 	switch ev.Type {
 	case MessageEventReasoning:
 		c.AddReasoningChunk(ev.Text)
@@ -2059,6 +2289,11 @@ func (c *Component) ApplyEvent(ev MessageEvent) bool {
 		}
 		if !ev.ToolStartTime.IsZero() {
 			c.SetToolStartTime(ev.ToolCallID, ev.ToolStartTime)
+		}
+		held := c.heldChildren[ev.ToolCallID]
+		delete(c.heldChildren, ev.ToolCallID)
+		for _, child := range held {
+			c.ApplyEvent(child)
 		}
 	case MessageEventToolResult:
 		if IsTaskTool(ev.ToolName) {
@@ -2097,6 +2332,24 @@ func (c *Component) ApplyEvent(ev MessageEvent) bool {
 	return true
 }
 
+// holdChild holds ev back when it is nested under a tool call that no
+// turn shows yet, and reports whether it did.
+func (c *Component) holdChild(ev MessageEvent) bool {
+	switch ev.Type {
+	case MessageEventToolCall, MessageEventToolResult, MessageEventChildResult:
+	default:
+		return false
+	}
+	if ev.ParentToolCallID == "" || c.parentTurn(ev.ParentToolCallID) != nil {
+		return false
+	}
+	if c.heldChildren == nil {
+		c.heldChildren = make(map[string][]MessageEvent)
+	}
+	c.heldChildren[ev.ParentToolCallID] = append(c.heldChildren[ev.ParentToolCallID], ev)
+	return true
+}
+
 // Close releases the resources owned by this Component.
 func (c *Component) Close() error {
 	c.closeTranscript()
@@ -2105,10 +2358,7 @@ func (c *Component) Close() error {
 		errs = append(errs, c.boxGraphics.Close())
 		c.boxGraphics = nil
 	}
-	if c.statusBar != nil {
-		c.shadedBar.setRunning(false, c.interrupter)
-		errs = append(errs, c.statusBar.Close())
-	}
+	errs = append(errs, c.closeStatusBars())
 	return errors.Join(errs...)
 }
 
@@ -2117,6 +2367,7 @@ func (c *Component) resetContent() {
 	c.closeTranscript()
 	c.currentTurn = nil
 	c.turnNode = nil
+	clear(c.heldChildren)
 	c.hoveredToolTurn = nil
 	c.hoveredTool = nil
 	c.breakReasoning()
@@ -2132,6 +2383,9 @@ func (c *Component) resetContent() {
 		c.progressNode = nil
 	}
 	c.queuedNodes = nil
+	if c.stash != nil {
+		c.stash.queued = nil
+	}
 	c.sentAttachments = nil
 	clear(c.sentText)
 	c.jumpHovered = false
@@ -2189,19 +2443,12 @@ func (c *Component) AddPrompt(
 		if header != "" {
 			label = header + ": " + title
 		}
-		qComp := component.NewSpan(
-			component.NewResponsiveString(label,
-				component.StringResponsiveConfig{
-					NoSplitWords: true,
-					StringConfig: c.cfg.ReceiveMessageStringConfig,
-				}),
-			c.cfg.ReceiveMessageSpanConfig,
-		)
 		c.activePromptNode = new(component.ListNode)
-		*c.activePromptNode = c.messages.PushBack(qComp)
+		*c.activePromptNode = c.messages.PushBack(c.promptQuestion(label))
 		c.freeInputPrompt = true
 		c.promptResult = resultCh
 		c.moveTrailingToBack()
+		c.stashCompose()
 		return oldCh
 	}
 
@@ -2235,6 +2482,63 @@ func (c *Component) removePrompt() {
 	c.activePromptNode = nil
 	c.promptResult = nil
 	c.freeInputPrompt = false
+	c.promptAnswer, c.promptAnswerOf = Draft{}, ""
+	c.restoreCompose()
+}
+
+// promptQuestion renders the question a prompt answered in the compose
+// input asks.
+func (c *Component) promptQuestion(label string) component.Responsive {
+	return component.NewSpan(
+		component.NewResponsiveString(label,
+			component.StringResponsiveConfig{
+				NoSplitWords: true,
+				StringConfig: c.cfg.ReceiveMessageStringConfig,
+			}),
+		c.cfg.ReceiveMessageSpanConfig,
+	)
+}
+
+// composeStash is the compose state a prompt answered in the compose
+// input sets aside: the draft, and the queued follow-ups, which would
+// otherwise read as part of the answer or be recalled into it.
+type composeStash struct {
+	draft  Draft
+	queued []component.Responsive
+}
+
+// stashCompose empties the compose input and hides the queued messages
+// for a prompt to be answered there. Only the first call before
+// restoreCompose has effect.
+func (c *Component) stashCompose() {
+	if c.stash != nil {
+		return
+	}
+	s := &composeStash{draft: c.TakeDraft()}
+	for _, node := range c.queuedNodes {
+		s.queued = append(s.queued, c.messages.Remove(node))
+	}
+	c.queuedNodes = nil
+	c.stash = s
+}
+
+// restoreCompose gives back what stashCompose set aside, replacing
+// whatever the prompt left in the compose input.
+func (c *Component) restoreCompose() {
+	s := c.stash
+	if s == nil {
+		return
+	}
+	maxOff, scrolled := c.scrollState()
+	defer c.restoreScroll(maxOff, scrolled)
+	c.stash = nil
+	c.RestoreDraft(s.draft)
+	for _, resp := range s.queued {
+		node := new(component.ListNode)
+		*node = c.messages.PushBack(resp)
+		c.queuedNodes = append(c.queuedNodes, node)
+	}
+	c.moveTrailingToBack()
 }
 
 // HasFreeInputPrompt returns true if a free-form text prompt is active.
@@ -2323,15 +2627,10 @@ func (c *Component) PromptInputMode() bool {
 	return c.promptInputMode
 }
 
-// PromptInput returns the active prompt input box, or nil.
-func (c *Component) PromptInput() *inputbox.Handler {
-	return c.promptInput
-}
-
-// StartPromptInput transitions from selection mode to text input mode.
-// It hides the selection, creates an inputbox, and pushes it to the list.
-// Returns false if no prompt is active or the current option does not
-// require input.
+// StartPromptInput transitions from selection mode to text input mode,
+// in which the answer is typed into the compose input, with the draft
+// and queued messages set aside until the prompt goes. Returns false if
+// no prompt is active or the current option does not require input.
 func (c *Component) StartPromptInput() bool {
 	if c.activePrompt == nil || !c.activePrompt.CursorRequiresInput() {
 		return false
@@ -2340,58 +2639,64 @@ func (c *Component) StartPromptInput() bool {
 	defer c.restoreScroll(maxOff, scrolled)
 
 	c.promptLabel = c.activePrompt.CursorLabel()
+	label := c.promptLabel
+	if c.activePrompt.header != "" {
+		label = c.activePrompt.header + ": " + label
+	}
+	label += " (type below, Enter to send, Ctrl-C to go back)"
 
-	// Remove the selection node from the list (but keep activePrompt
-	// reference so HasActivePrompt still returns true for the outer
-	// check in the handler — we clear it on dismiss).
+	// The selection gives way to the question it now asks, keeping
+	// activePrompt so that HasActivePrompt still holds until dismissal.
 	if c.activePromptNode != nil {
 		c.messages.Remove(c.activePromptNode)
-		c.activePromptNode = nil
 	}
-
-	// Create a simple inputbox for typing feedback.
-	ib := inputbox.New(
-		inputbox.WithPlaceholderText("Type your feedback and press Enter to submit (Ctrl-C to go back)"),
-	)
-	// Ensure the inputbox has a non-zero width so that Cursor() does not
-	// divide by zero before the next Draw/layout pass sizes it properly.
-	if c.width > 0 {
-		ib.Resize(c.width, 1)
+	c.activePromptNode = new(component.ListNode)
+	*c.activePromptNode = c.messages.PushBack(c.promptQuestion(label))
+	c.moveTrailingToBack()
+	c.stashCompose()
+	if c.promptAnswerOf == c.promptLabel {
+		c.RestoreDraft(c.promptAnswer)
 	}
-	// Use the same styling as the main input box.
-	if c.cfg.InputBox.ContentAttr != (term.Attributes{}) {
-		ib.SetAttr(c.cfg.InputBox.ContentAttr)
-	}
-
-	c.promptInput = ib
 	c.promptInputMode = true
-	c.promptInputNode = new(component.ListNode)
-	*c.promptInputNode = c.messages.PushBack(ib)
 	return true
 }
 
-// removePromptInput cleans up the text input node if active.
+// CancelPromptInput leaves text input mode for the options of the
+// prompt, keeping what was typed for when the same option is picked
+// again. It reports whether the prompt was in text input mode.
+func (c *Component) CancelPromptInput() bool {
+	if !c.promptInputMode || c.activePrompt == nil {
+		return false
+	}
+	maxOff, scrolled := c.scrollState()
+	defer c.restoreScroll(maxOff, scrolled)
+	c.promptAnswer, c.promptAnswerOf = c.TakeDraft(), c.promptLabel
+	c.removePromptInput()
+	if c.activePromptNode != nil {
+		c.messages.Remove(c.activePromptNode)
+	}
+	c.activePromptNode = new(component.ListNode)
+	*c.activePromptNode = c.messages.PushBack(c.activePrompt)
+	c.moveTrailingToBack()
+	c.restoreCompose()
+	return true
+}
+
+// removePromptInput leaves text input mode.
 func (c *Component) removePromptInput() {
-	if !c.promptInputMode {
-		return
-	}
-	if c.promptInputNode != nil {
-		c.messages.Remove(c.promptInputNode)
-		c.promptInputNode = nil
-	}
-	c.promptInput = nil
 	c.promptInputMode = false
 	c.promptLabel = ""
 }
 
-// PreparePromptInputSubmit removes the prompt input and returns the
-// result channel, the selected label, and the typed text.
+// PreparePromptInputSubmit removes the prompt, giving the compose input
+// back its draft, and returns the result channel, the selected label,
+// and the typed text.
 // Returns (nil, "", "") if not in input mode or text is empty.
 func (c *Component) PreparePromptInputSubmit() (chan<- []string, string, string) {
-	if !c.promptInputMode || c.promptInput == nil {
+	if !c.promptInputMode {
 		return nil, "", ""
 	}
-	text := strings.TrimSpace(c.promptInput.Text())
+	text := strings.TrimSpace(c.input.Text())
 	if text == "" {
 		return nil, "", ""
 	}
@@ -2400,22 +2705,6 @@ func (c *Component) PreparePromptInputSubmit() (chan<- []string, string, string)
 	c.removePromptInput()
 	c.removePrompt()
 	return ch, label, text
-}
-
-// PromptInputCursor returns the cursor position for the prompt input box
-// in coordinates relative to the Component's origin.
-func (c *Component) PromptInputCursor() (term.Coordinates, term.CursorStyle, bool) {
-	if !c.promptInputMode || c.promptInput == nil || c.promptInputNode == nil {
-		return term.Coordinates{}, 0, false
-	}
-	cursor, style, ok := c.promptInput.Cursor()
-	if !ok {
-		return cursor, style, false
-	}
-	// Offset by the node's position in the messages list.
-	nodePos := c.promptInputNode.Position()
-	cursor = term.CoordinatesSum(cursor, nodePos)
-	return cursor, style, true
 }
 
 func (c *Component) boxWidth(width int) int {
@@ -2449,10 +2738,13 @@ func (c *Component) drawStatusBarImages(w term.Writer) {
 // shows the state once it is enabled.
 func (c *Component) SetStatusBarState(fn func(*StatusBarState)) {
 	fn(&c.barState)
+	state := c.barState
+	if c.otherBar != nil {
+		c.otherBar.SetState(func(s *StatusBarState) { *s = state })
+	}
 	if c.statusBar == nil {
 		return
 	}
-	state := c.barState
 	c.statusBar.SetState(func(s *StatusBarState) { *s = state })
 	if c.shadedBar.setRunning(state.Active, c.interrupter) {
 		// The effect only repaints on its own ticker, so the frame

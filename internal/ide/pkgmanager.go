@@ -97,6 +97,9 @@ type localPkgManager struct {
 	*pkgManager
 	pkg *idepkg.Manager
 	uc  *idepkg.UpdateChecker
+	// libDir is what the editor's tools list packages through: see
+	// sharedLibDir.
+	libDir *sharedLibDir
 }
 
 type installStorageValue struct {
@@ -113,7 +116,6 @@ func (m *localPkgManager) init(
 	scheduleNextTick func(func()) bool,
 	editorMode string,
 	autoInstall bool,
-	afterConfigMerge func(idepkg.ConfigMergeEvent) (idepkg.ConfigMergeResult, error),
 	gitRemoteURL func(pkgID string) string,
 	trust *pkgtrust.Store,
 ) {
@@ -130,14 +132,10 @@ func (m *localPkgManager) init(
 	opts := []idepkg.Option{
 		idepkg.WithFrameCharSet(fcs),
 		idepkg.WithEditorMode(editorMode),
-		idepkg.WithConfigBase(func() map[string]any {
-			cfg, err := wh.reloadConfig()
-			if err != nil {
-				return nil
-			}
-			return cfg.cfg
+		idepkg.WithAfterConfigWrite(func(pkgID string) {
+			wh.configChanged(configChangeRequest{source: "package " + pkgID})
 		}),
-		idepkg.WithAfterConfigMerge(afterConfigMerge),
+		idepkg.WithAfterInstall(func(string) { wh.packageInstalled() }),
 	}
 	m.pkg = idepkg.NewManager(n, composed, storage, trust, scheme, dataDir,
 		configPath, prompter, scheduleNextTick, interrupter,
@@ -146,7 +144,18 @@ func (m *localPkgManager) init(
 	m.uc = idepkg.NewUpdateChecker(m.pkg)
 	m.pkgManager = newPkgManager(m.pkg, "", nil, n, storage, wh,
 		scheduleNextTick, interrupter, autoInstall)
+	m.libDir = newSharedLibDir(installedPackages{m.pkg}, m.pkgManager, true)
 	m.uc.Start(context.Background())
+}
+
+// installedPackages is a syntax.PkgManager of the packages m has
+// installed. Unlike pkgManager, it never offers to install a missing one.
+type installedPackages struct {
+	m idepkg.PackageManager
+}
+
+func (p installedPackages) LibDir(ctx context.Context, pkgID string) (sdkiterator.Iterator[string], error) {
+	return p.m.LibDir(ctx, pkgID)
 }
 
 func (m *localPkgManager) Close() error {

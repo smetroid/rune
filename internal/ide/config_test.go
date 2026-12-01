@@ -43,15 +43,18 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/clipboard"
 	"github.com/unstablebuild/rune-go-sdk/component"
 	"github.com/unstablebuild/rune-go-sdk/term"
-	"github.com/unstablebuild/rune-go-sdk/tui"
 	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/cell"
 	tcomponent "unstable.build/rune/internal/component"
+	"unstable.build/rune/internal/component/gshader"
+	"unstable.build/rune/internal/component/gshader/gshadertest"
+	"unstable.build/rune/internal/component/gshader/kageshader"
 	"unstable.build/rune/internal/component/imagecomp"
 	"unstable.build/rune/internal/component/notifications"
 	"unstable.build/rune/internal/component/template"
 	"unstable.build/rune/internal/handler"
 	"unstable.build/rune/internal/handler/command"
+	"unstable.build/rune/internal/handler/search"
 	"unstable.build/rune/internal/ide/ideacp"
 	"unstable.build/rune/internal/ide/idedebug"
 	"unstable.build/rune/internal/ide/idelsp"
@@ -294,6 +297,14 @@ browser:
         clicked_attr:
             bg: purple
             fg: white
+        field_attr:
+            bg: navy
+        focus_field_attr:
+            bg: blue
+            fg: white
+        placeholder_attr:
+            fg: silver
+            flags: italic
     window_manager:
         frame: true
         dim: false
@@ -485,8 +496,8 @@ func assertDefaultConfig(t *testing.T, cfg *ideConfig) {
 
 	assert.Equal(t, browser.DefaultConfig().FocusTabAttr, cfg.focusTabAttr())
 	assert.Equal(t, browser.DefaultConfig().NonFocusTabAttr, cfg.nonFocusTabAttr())
-	assert.Equal(t, term.Attributes{}, cfg.workspaceWallpaperAttr())
-	assert.Equal(t, term.Attributes{}, cfg.workspaceWallpaperBackgroundAttr())
+	assert.Equal(t, term.Attributes{}, cfg.wallpaperStyleAttr("", "wallpaper_attr"))
+	assert.Equal(t, term.Attributes{}, cfg.wallpaperStyleAttr("", "wallpaper_background_attr"))
 	selectAttr := term.Attributes{Attrs: term.AttrReverse}
 
 	reservoir := cfg.initialTerminalCapacity()
@@ -599,10 +610,13 @@ func TestStatusInboxStyle(t *testing.T) {
 	attrKeys := []string{
 		"marker_attr", "selected_attr", "hover_attr", "workspace_attr", "workspace_highlight_attr",
 		"progress_attr", "progress_done_attr", "progress_remaining_attr", "progress_remaining_selected_attr",
-		"progress_label_attr", "more_below_attr", "divider_attr", "placeholder_attr",
+		"progress_label_attr", "more_below_attr", "sidebar_attr", "placeholder_attr",
 	}
-	invalid := map[string]any{"marker": true, "progress_bar": true, "more_below": true}
-	wantInvalid := []string{"program_status.marker", "program_status.progress_bar", "program_status.more_below"}
+	invalid := map[string]any{"marker": true, "progress_bar": true, "more_below": true, "sidebar_margin": 1}
+	wantInvalid := []string{
+		"program_status.marker", "program_status.progress_bar", "program_status.more_below",
+		"program_status.sidebar_margin",
+	}
 	for _, key := range attrKeys {
 		invalid[key] = "gray"
 		wantInvalid = append(wantInvalid, "program_status."+key)
@@ -654,7 +668,8 @@ func TestStatusInboxStyle(t *testing.T) {
 				"progress_label_attr":              map[string]any{"fg": "aqua"},
 				"more_below":                       "↓",
 				"more_below_attr":                  map[string]any{"fg": "yellow"},
-				"divider_attr":                     map[string]any{"fg": "olive"},
+				"sidebar_attr":                     map[string]any{"fg": "white", "bg": "olive"},
+				"sidebar_margin":                   map[string]any{"top": 2, "left": 3, "bottom": 1, "right": 4},
 				"placeholder_attr":                 map[string]any{"fg": "fuchsia"},
 			}},
 			want: func() idestatus.InboxStyle {
@@ -673,10 +688,32 @@ func TestStatusInboxStyle(t *testing.T) {
 				s.ProgressLabelAttr = term.Attributes{Fg: term.ColorAqua}
 				s.MoreBelow = '↓'
 				s.MoreBelowAttr = term.Attributes{Fg: term.ColorYellow}
-				s.DividerAttr = term.Attributes{Fg: term.ColorOlive}
+				s.SidebarAttr = term.Attributes{Fg: term.ColorWhite, Bg: term.ColorOlive}
+				s.SidebarMargin = idestatus.Margin{Top: 2, Left: 3, Bottom: 1, Right: 4}
 				s.PlaceholderAttr = term.Attributes{Fg: term.ColorFuchsia}
 				return s
 			}(),
+		},
+		{
+			name: "a margin keeps the default sides it leaves out",
+			cfg:  map[string]any{"program_status": map[string]any{"sidebar_margin": map[string]any{"top": 5}}},
+			want: func() idestatus.InboxStyle {
+				s := def
+				s.SidebarMargin.Top = 5
+				return s
+			}(),
+		},
+		{
+			name: "invalid sides of the margin keep their defaults",
+			cfg: map[string]any{"program_status": map[string]any{"sidebar_margin": map[string]any{
+				"right": -1, "left": "wide", "bottom": 2,
+			}}},
+			want: func() idestatus.InboxStyle {
+				s := def
+				s.SidebarMargin.Bottom = 2
+				return s
+			}(),
+			wantErr: []string{"program_status.sidebar_margin.left", "program_status.sidebar_margin.right"},
 		},
 		{
 			name: "the same character all along the bar",
@@ -767,79 +804,56 @@ func TestStatusInboxStyle(t *testing.T) {
 			},
 		},
 		{
-			name: "divider charset",
-			cfg: map[string]any{"program_status": map[string]any{"divider_charset": map[string]any{
-				"top": "╦", "vertical_top": "║", "vertical": "┃", "bottom": "╩",
-				"graphics": map[string]any{
-					"mode": "overlay", "top": "file:///divider/t.png",
-					"vertical": "file:///divider/v.png", "bottom": "file:///divider/b.png",
-					"outset": map[string]any{"left": 1, "right": 2, "inward": 3},
+			name: "a focus block over the style",
+			cfg: map[string]any{"program_status": map[string]any{
+				"selected_attr": map[string]any{"bg": "navy"},
+				"sidebar_attr":  map[string]any{"bg": "olive"},
+				"images": map[string]any{
+					"idle":     map[string]any{"middle": "file:///inbox/idle.png"},
+					"selected": map[string]any{"middle": "file:///inbox/selected.png"},
 				},
-			}}},
-			want: func() idestatus.InboxStyle {
-				s := def
-				s.Divider = tcomponent.DividerCharSet{
-					Top: '╦', VerticalTop: '║', Vertical: '┃', VerticalBottom: '┃', Bottom: '╩',
-					Graphics: tcomponent.DividerGraphics{
-						Top: "file:///divider/t.png", Vertical: "file:///divider/v.png",
-						Bottom: "file:///divider/b.png", Overlay: true,
-						Outset: tcomponent.DividerOutset{Left: 1, Right: 2, Inward: 3},
+				"focus": map[string]any{
+					"selected_attr": map[string]any{"bg": "blue"},
+					"sidebar_attr":  map[string]any{"bg": "green"},
+					"images": map[string]any{
+						"selected": map[string]any{"middle": "file:///inbox/focus.png"},
 					},
-				}
-				return s
-			}(),
-		},
-		{
-			name: "the divider takes the window frame's left edge",
-			cfg: map[string]any{"browser": map[string]any{"window_manager": map[string]any{
-				"frame_charset": map[string]any{
-					"verticalleft": "▏",
-					"graphics":     map[string]any{"mode": "overlay", "verticalleft": "file:///frame/left.png"},
 				},
-			}}},
+			}},
 			want: func() idestatus.InboxStyle {
 				s := def
-				s.Divider.VerticalTop, s.Divider.Vertical, s.Divider.VerticalBottom = '▏', '▏', '▏'
-				s.Divider.Graphics = tcomponent.DividerGraphics{Vertical: "file:///frame/left.png", Overlay: true}
+				s.SelectedAttr = term.Attributes{Bg: term.ColorNavy}
+				s.SidebarAttr = term.Attributes{Bg: term.ColorOlive}
+				s.Images = browser.PromptImages{
+					Idle:     browser.PromptButtonImage{Middle: "file:///inbox/idle.png"},
+					Selected: browser.PromptButtonImage{Middle: "file:///inbox/selected.png"},
+				}
+				focus := s
+				focus.SelectedAttr = term.Attributes{Bg: term.ColorBlue}
+				focus.SidebarAttr = term.Attributes{Bg: term.ColorGreen}
+				focus.Images.Selected = browser.PromptButtonImage{Middle: "file:///inbox/focus.png"}
+				s.Focus = &focus
 				return s
 			}(),
 		},
 		{
-			name: "the divider clears the image it takes from the frame",
-			cfg: map[string]any{
-				"browser": map[string]any{"window_manager": map[string]any{"frame_charset": map[string]any{
-					"graphics": map[string]any{"verticalleft": "file:///frame/left.png"},
-				}}},
-				"program_status": map[string]any{"divider_charset": map[string]any{
-					"graphics": map[string]any{"vertical": ""},
-				}},
-			},
-			want: def,
-		},
-		{
-			name: "an invalid divider image draws none of the divider's images",
-			cfg: map[string]any{"program_status": map[string]any{"divider_charset": map[string]any{
-				"bottom":   "╩",
-				"graphics": map[string]any{"top": "file:///divider/t.png", "mode": "sideways"},
-			}}},
+			name: "an invalid focus block entry",
+			cfg: map[string]any{"program_status": map[string]any{
+				"focus": map[string]any{"marker": true},
+			}},
 			want: func() idestatus.InboxStyle {
 				s := def
-				s.Divider.Bottom = '╩'
+				focus := def
+				s.Focus = &focus
 				return s
 			}(),
-			wantErr: []string{"program_status.divider_charset"},
+			wantErr: []string{"program_status.focus.marker"},
 		},
 		{
-			name: "invalid divider characters keep their defaults",
-			cfg: map[string]any{"program_status": map[string]any{"divider_charset": map[string]any{
-				"top": true, "vertical": []any{"│"},
-				"graphics": map[string]any{"outset": map[string]any{"left": -1}},
-			}}},
-			want: def,
-			wantErr: []string{
-				"program_status.divider_charset.top", "program_status.divider_charset.vertical",
-				"program_status.divider_charset.graphics.outset.left",
-			},
+			name:    "a focus block that isn't a table",
+			cfg:     map[string]any{"program_status": map[string]any{"focus": "blue"}},
+			want:    def,
+			wantErr: []string{"program_status.focus"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1942,7 +1956,7 @@ func TestConfigDecodeError(t *testing.T) {
 	}
 	ret.sounds = sounds.Silent
 	ret.scheduleNextTick = term.ScheduleNextTick
-	err = loadFileConfig(&ret, f.Name())
+	err = loadFileConfig(&ret, f.Name(), "")
 	assert.Error(t, err)
 	assertDefaultConfig(t, &ret)
 }
@@ -1959,8 +1973,12 @@ func TestConfigSetting(t *testing.T) {
 	assert.Equal(t, 4, cfg.editorTabspaces())
 	assert.Equal(t, 72, cfg.editorRuler())
 	assert.True(t, cfg.editorAutoPair())
-	_, ok := cfg.wallpaper().NewComponent().(component.String)
-	assert.True(t, ok)
+	wallpaper := cfg.wallpaper().NewComponent()
+	wallpaper.Resize(3, 1)
+	sw := term.NewStringWriter(3, 1)
+	wallpaper.Draw(sw)
+	require.NoError(t, sw.Flush())
+	assert.Equal(t, "abc", strings.TrimSpace(sw.String()))
 	assert.Equal(t, "/tmp/debug.log", cfg.logOutputPath())
 	level, slogLevel := cfg.logLevel()
 	assert.Equal(t, logrus.TraceLevel, level)
@@ -2095,7 +2113,8 @@ func TestConfigSetting(t *testing.T) {
 			Commands: []string{"x"},
 		},
 	}
-	actualCommandAliases := cfg.commandAliases()
+	actualCommandAliases := cfg.commandAliases(search.NewHistory(
+		cfg.storage, commandHistoryDocumentID, cfg.commandMaxHistory()))
 	parcelsAlias := actualCommandAliases["parcels"]
 	require.Len(t, parcelsAlias.Completers, 1)
 	assert.NotNil(t, parcelsAlias.Completers[0])
@@ -2265,8 +2284,10 @@ func TestConfigSetting(t *testing.T) {
 
 	assert.Equal(t, term.Attributes{Fg: term.GetColor("#f0f0f0")}, cfg.focusTabAttr())
 	assert.Equal(t, term.Attributes{Fg: term.ColorWhite}, cfg.nonFocusTabAttr())
-	assert.Equal(t, term.Attributes{Fg: term.ColorYellow, Bg: term.ColorWhite}, cfg.workspaceWallpaperAttr())
-	assert.Equal(t, term.Attributes{Bg: term.ColorWhite}, cfg.workspaceWallpaperBackgroundAttr())
+	assert.Equal(t, term.Attributes{Fg: term.ColorYellow, Bg: term.ColorWhite},
+		cfg.wallpaperStyleAttr("", "wallpaper_attr"))
+	assert.Equal(t, term.Attributes{Bg: term.ColorWhite},
+		cfg.wallpaperStyleAttr("", "wallpaper_background_attr"))
 
 	reservoir := cfg.initialTerminalCapacity()
 	assert.Equal(t, 0, reservoir)
@@ -2390,11 +2411,14 @@ func TestConfigSetting(t *testing.T) {
 	}, cfg.tabStatusNotifyConfig())
 
 	expectedPrompt := browser.PromptConfig{
-		TextAttr:      term.Attributes{Fg: term.ColorTeal},
-		HighlightAttr: term.Attributes{Fg: term.GetColor("#f0f0f0"), Bg: term.ColorRed},
-		HoverAttr:     term.Attributes{Fg: term.ColorNavy, Bg: term.ColorSilver},
-		ClickedAttr:   term.Attributes{Fg: term.ColorWhite, Bg: term.ColorPurple},
-		MinWidth:      browser.DefaultConfig().MinWidth,
+		TextAttr:        term.Attributes{Fg: term.ColorTeal},
+		HighlightAttr:   term.Attributes{Fg: term.GetColor("#f0f0f0"), Bg: term.ColorRed},
+		HoverAttr:       term.Attributes{Fg: term.ColorNavy, Bg: term.ColorSilver},
+		ClickedAttr:     term.Attributes{Fg: term.ColorWhite, Bg: term.ColorPurple},
+		FieldAttr:       term.Attributes{Bg: term.ColorNavy},
+		FocusFieldAttr:  term.Attributes{Fg: term.ColorWhite, Bg: term.ColorBlue},
+		PlaceholderAttr: term.Attributes{Fg: term.ColorSilver, Attrs: term.AttrItalic},
+		MinWidth:        browser.DefaultConfig().MinWidth,
 	}
 	assert.Equal(t, expectedPrompt, cfg.promptConfig())
 
@@ -2529,8 +2553,8 @@ func TestConfigWallpaperResolvesTheImagesThenTheTextThenTheLogo(t *testing.T) {
 
 	logo := func(text string, fps int) Logo {
 		return Logo{
-			Wallpaper: browser.Wallpaper{NewComponent: func() tui.Component {
-				return component.NewString(text)
+			Wallpaper: browser.Wallpaper{NewComponent: func() browser.ComponentCloser {
+				return browser.NopCloser(component.NewString(text))
 			}},
 			ShaderFPS: fps,
 		}
@@ -2715,6 +2739,106 @@ func TestConfigWallpaperResolvesTheImagesThenTheTextThenTheLogo(t *testing.T) {
 	}
 }
 
+func TestConfigWallpaperResolvesTheFocusWallpaper(t *testing.T) {
+	logo := Logo{
+		Wallpaper: browser.Wallpaper{NewComponent: func() browser.ComponentCloser {
+			return browser.NopCloser(component.NewString("logo"))
+		}},
+		ShaderFPS: 1,
+	}
+	yellow := term.Attributes{Fg: term.ColorYellow}
+	// drawn returns the text w draws and the cell of its first rune.
+	drawn := func(w browser.Wallpaper) (string, term.Cell) {
+		comp := w.NewComponent()
+		comp.Resize(10, 1)
+		sw := term.NewStringWriter(10, 1)
+		comp.Draw(sw)
+		require.NoError(t, sw.Flush())
+		var first term.Cell
+		for _, c := range sw.Cells() {
+			if c.Ch != 0 && c.Ch != ' ' {
+				first = c
+				break
+			}
+		}
+		return strings.TrimSpace(sw.String()), first
+	}
+	cases := []struct {
+		name      string
+		workspace map[string]any
+		// wantFocus is the focus wallpaper's text, empty for none.
+		wantFocus   string
+		wantFocusFg term.Color
+		wantFocusBg term.Color
+		wantErr     string
+	}{
+		{
+			name:      "no focus keys show the normal wallpaper",
+			workspace: map[string]any{"wallpaper_ascii": "N"},
+		},
+		{
+			name: "the focus text with the normal attributes",
+			workspace: map[string]any{
+				"wallpaper_ascii": "N", "focus_wallpaper_ascii": "F",
+				"wallpaper_attr": map[string]any{"fg": "yellow"},
+			},
+			wantFocus:   "F",
+			wantFocusFg: yellow.Fg,
+		},
+		{
+			name: "a focus attribute alone restyles the normal text",
+			workspace: map[string]any{
+				"wallpaper_ascii":                 "N",
+				"focus_wallpaper_background_attr": map[string]any{"bg": "navy"},
+			},
+			wantFocus:   "N",
+			wantFocusBg: term.ColorNavy,
+		},
+		{
+			name: "an empty focus text shows the logo",
+			workspace: map[string]any{
+				"wallpaper_ascii": "N", "focus_wallpaper_ascii": "",
+			},
+			wantFocus: "logo",
+		},
+		{
+			name: "focus errors are reported under their own keys",
+			workspace: map[string]any{
+				"wallpaper_ascii": "N", "focus_wallpaper_image": "/nonexistent.png",
+			},
+			wantFocus: "logo",
+			wantErr:   "workspace.focus_wallpaper_image",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &ideConfig{
+				cfg:    map[string]any{"workspace": tc.workspace},
+				errors: map[string]error{},
+				logo:   &logo,
+			}
+			wallpaper := cfg.wallpaper()
+			text, _ := drawn(wallpaper)
+			assert.Equal(t, "N", text, "the normal wallpaper keeps the normal keys")
+			assert.Equal(t, term.Attributes{}, wallpaper.BackgroundAttr)
+			if tc.wantFocus == "" {
+				assert.Nil(t, wallpaper.Focus)
+			} else if assert.NotNil(t, wallpaper.Focus) {
+				text, first := drawn(*wallpaper.Focus)
+				assert.Equal(t, tc.wantFocus, text)
+				assert.Equal(t, tc.wantFocusFg, first.Fg)
+				assert.Equal(t, tc.wantFocusBg, first.Bg)
+			}
+			if tc.wantErr == "" {
+				assert.Empty(t, cfg.errors)
+			} else {
+				assert.Len(t, cfg.errors, 1)
+				assert.Contains(t, cfg.errors, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestConfigWallpaperImageSection(t *testing.T) {
 	const lengthErr = `must be a number of cells, such as 40, or a percentage of the ` +
 		`window from 1% to 100%, such as "60%"`
@@ -2771,7 +2895,7 @@ func TestConfigWallpaperImageSection(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &ideConfig{errors: map[string]error{}}
-			assert.Equal(t, tc.want, cfg.wallpaperImageConfig(config.MapConfig(tc.section)))
+			assert.Equal(t, tc.want, cfg.wallpaperImageConfig(config.MapConfig(tc.section), "wallpaper_image"))
 			errs := map[string]string{}
 			for key, err := range cfg.errors {
 				errs[key] = err.Error()
@@ -2881,6 +3005,107 @@ func TestConfigWindowFrameGraphics(t *testing.T) {
 			assert.ErrorContains(t, cfg.errors[errKey], tc.wantError)
 		})
 	}
+}
+
+func TestConfigOptionalFloatingCharsets(t *testing.T) {
+	for _, key := range []string{"floating_frame_charset", "focus_floating_frame_charset", "focus_window_bar_charset"} {
+		for _, tc := range []struct {
+			name             string
+			value            any
+			present, invalid bool
+		}{
+			{name: "omitted"},
+			{name: "empty", present: true, value: map[string]any{}},
+			{name: "partial", present: true, value: map[string]any{"topleft": "X", "left": "X", "graphics": map[string]any{"mode": "overlay"}}},
+			{name: "cleared", present: true, value: map[string]any{"graphics": map[string]any{"topleft": "", "left": ""}}},
+			{name: "invalid table", present: true, invalid: true, value: true},
+			{name: "invalid graphics", present: true, invalid: true, value: map[string]any{"graphics": true}},
+			{name: "invalid URI", present: true, invalid: true, value: map[string]any{"graphics": map[string]any{"topleft": "ftp://bad/image.png", "left": "ftp://bad/image.png"}}},
+			{name: "invalid mode", present: true, invalid: true, value: map[string]any{"graphics": map[string]any{"mode": "bad"}}},
+		} {
+			t.Run(key+"/"+tc.name, func(t *testing.T) {
+				wm := map[string]any{
+					"frame_charset":       map[string]any{"graphics": map[string]any{"topleft": "file:///normal.png"}},
+					"focus_frame_charset": map[string]any{"graphics": map[string]any{"topleft": "file:///focus.png"}},
+					"window_bar_charset":  map[string]any{"graphics": map[string]any{"left": "file:///bar.png", "outset": map[string]any{"top": 2, "sides": 1}}},
+				}
+				if key == "focus_floating_frame_charset" {
+					wm["floating_frame_charset"] = map[string]any{"graphics": map[string]any{"topleft": "file:///floating.png"}}
+				}
+				if tc.present {
+					wm[key] = tc.value
+				}
+				cfg := &ideConfig{cfg: map[string]any{"browser": map[string]any{"window_manager": wm}}, errors: map[string]error{}}
+				got := cfg.windowManagerConfig()
+				assert.Equal(t, "file:///normal.png", got.FrameCharSet.Graphics.TopLeft)
+				assert.Equal(t, "file:///focus.png", got.FocusFrameCharSet.Graphics.TopLeft)
+				assert.Equal(t, "file:///bar.png", got.WindowBarCharSet.Graphics.Left)
+				var actual any
+				var expected any
+				switch key {
+				case "floating_frame_charset", "focus_floating_frame_charset":
+					p, base := got.FloatingFrameCharSet, got.FrameCharSet
+					if key == "focus_floating_frame_charset" {
+						p, base = got.FocusFloatingFrameCharSet, got.FocusFrameCharSet
+					}
+					if tc.name == "partial" {
+						base.TopLeft = 'X'
+						base.Graphics.Overlay = true
+					}
+					if tc.name == "cleared" {
+						base.Graphics.TopLeft = ""
+					}
+					actual, expected = p, &base
+				default:
+					base := got.WindowBarCharSet
+					if tc.name == "partial" {
+						base.Left = 'X'
+						base.Graphics.Overlay = true
+					}
+					if tc.name == "cleared" {
+						base.Graphics.Left = ""
+					}
+					actual, expected = got.FocusWindowBarCharSet, &base
+				}
+				if !tc.present || tc.invalid {
+					assert.Nil(t, actual)
+				} else {
+					assert.Equal(t, expected, actual)
+				}
+				if tc.invalid {
+					assert.Contains(t, cfg.errors, "window_manager."+key)
+				} else {
+					assert.Empty(t, cfg.errors)
+				}
+			})
+		}
+	}
+}
+
+func TestConfigFloatingHUDImageURIs(t *testing.T) {
+	wm := map[string]any{}
+	want := []string{}
+	for _, key := range []string{"floating_frame_charset", "focus_floating_frame_charset", "focus_window_bar_charset"} {
+		slots := []string{"topleft", "topright", "bottomleft", "bottomright", "horizontaltop", "horizontalbottom", "verticalleft", "verticalright"}
+		if key == "focus_window_bar_charset" {
+			slots = []string{"left", "horizontal", "right"}
+		}
+		g := map[string]any{}
+		for _, slot := range slots {
+			uri := "file:///" + key + "/" + slot + ".png"
+			g[slot] = uri
+			want = append(want, uri)
+		}
+		wm[key] = map[string]any{"graphics": g}
+	}
+	cfg := &ideConfig{cfg: map[string]any{"browser": map[string]any{"window_manager": wm}}, errors: map[string]error{}}
+	var style hudStyle
+	style.browser.WindowManager = cfg.windowManagerConfig()
+	assert.ElementsMatch(t, want, style.imageURIs())
+	assert.Empty(t, cfg.errors)
+	clear(wm)
+	style.browser.WindowManager = cfg.windowManagerConfig()
+	assert.Empty(t, style.imageURIs(), "removing optional styles removes their image URIs")
 }
 
 func TestConfigWindowScrollBarCharset(t *testing.T) {
@@ -3041,6 +3266,195 @@ func TestConfigWindowScrollBarCharset(t *testing.T) {
 	}
 }
 
+func TestConfigFocusScrollBarCharset(t *testing.T) {
+	cases := []struct {
+		name      string
+		wm        map[string]any
+		want      *component.ScrollBarCharSet
+		wantHover *component.ScrollBarCharSet
+		wantError string
+	}{
+		{
+			name: "unset keeps the normal one",
+			wm: map[string]any{"scroll_bar_charset": map[string]any{
+				"middle_char": "▐",
+			}},
+		},
+		{
+			name: "slots left out are the normal one's",
+			wm: map[string]any{
+				"scroll_bar_charset": map[string]any{
+					"top_char": "▗", "middle_char": "▐", "hover_middle_char": "█",
+					"graphics": map[string]any{
+						"mode": "overlay", "middle_char": "file:///bar/middle.png",
+					},
+				},
+				"focus_scroll_bar_charset": map[string]any{
+					"middle_char": "┃",
+					"graphics": map[string]any{
+						"middle_char":       "file:///bar/focused-middle.png",
+						"hover_middle_char": "file:///bar/focused-hover.png",
+					},
+				},
+			},
+			want: &component.ScrollBarCharSet{
+				Top: '▗', Middle: '┃',
+				Graphics: component.ScrollBarCharSetGraphics{
+					Middle: "file:///bar/focused-middle.png", Overlay: true,
+				},
+			},
+			wantHover: &component.ScrollBarCharSet{
+				Middle: '█',
+				Graphics: component.ScrollBarCharSetGraphics{
+					Middle: "file:///bar/focused-hover.png", Overlay: true,
+				},
+			},
+		},
+		{
+			name: "an empty URI clears a slot",
+			wm: map[string]any{
+				"scroll_bar_charset": map[string]any{"graphics": map[string]any{
+					"middle_char": "file:///bar/middle.png",
+				}},
+				"focus_scroll_bar_charset": map[string]any{"graphics": map[string]any{
+					"middle_char": "",
+				}},
+			},
+			want:      &component.ScrollBarCharSet{},
+			wantHover: &component.ScrollBarCharSet{},
+		},
+		{
+			name: "invalid graphics are reported",
+			wm: map[string]any{"focus_scroll_bar_charset": map[string]any{
+				"middle_char": "┃",
+				"graphics":    map[string]any{"middle_char": "ftp://example.com/x.png"},
+			}},
+			want:      &component.ScrollBarCharSet{Middle: '┃'},
+			wantHover: &component.ScrollBarCharSet{},
+			wantError: "window_manager.focus_scroll_bar_charset",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &ideConfig{cfg: map[string]any{
+				"browser": map[string]any{"window_manager": tc.wm},
+			}, errors: map[string]error{}}
+
+			wmCfg := cfg.windowManagerConfig()
+			assert.Equal(t, tc.want, wmCfg.FocusScrollBarCharSet)
+			assert.Equal(t, tc.wantHover, wmCfg.FocusScrollBarHoverCharSet)
+			if tc.wantError == "" {
+				assert.Empty(t, cfg.errors)
+			} else {
+				assert.Len(t, cfg.errors, 1)
+				assert.Contains(t, cfg.errors, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestConfigWindowBackground(t *testing.T) {
+	navy, teal := term.ColorNavy, term.ColorTeal
+	cases := []struct {
+		name      string
+		wm        map[string]any
+		want      tcomponent.WindowBackground
+		wantFocus *tcomponent.WindowBackground
+		wantError string
+	}{
+		{
+			name: "unset draws no background",
+			wm:   map[string]any{},
+		},
+		{
+			name: "the colour and panel",
+			wm: map[string]any{
+				"background_attr": map[string]any{"bg": "navy", "fg": "teal", "attrs": "bold"},
+				"background_graphics": map[string]any{
+					"center": "file:///panel/center.png", "topleft": "file:///panel/tl.png",
+					"fit": "tile",
+				},
+			},
+			want: tcomponent.WindowBackground{
+				Attr: term.Attributes{Fg: teal, Bg: navy},
+				Graphics: tcomponent.BackgroundGraphics{
+					Center: "file:///panel/center.png", TopLeft: "file:///panel/tl.png",
+					Fit: term.ImageFitTile,
+				},
+			},
+		},
+		{
+			name: "the focus keys inherit what they leave out",
+			wm: map[string]any{
+				"background_attr": map[string]any{"bg": "navy", "fg": "teal"},
+				"background_graphics": map[string]any{
+					"center": "file:///panel/center.png", "topleft": "file:///panel/tl.png",
+					"fit": "tile",
+				},
+				"focus_background_attr": map[string]any{"bg": "teal"},
+				"focus_background_graphics": map[string]any{
+					"center": "file:///focused/center.png", "topleft": "",
+				},
+			},
+			want: tcomponent.WindowBackground{
+				Attr: term.Attributes{Fg: teal, Bg: navy},
+				Graphics: tcomponent.BackgroundGraphics{
+					Center: "file:///panel/center.png", TopLeft: "file:///panel/tl.png",
+					Fit: term.ImageFitTile,
+				},
+			},
+			wantFocus: &tcomponent.WindowBackground{
+				Attr: term.Attributes{Fg: teal, Bg: teal},
+				Graphics: tcomponent.BackgroundGraphics{
+					Center: "file:///focused/center.png", Fit: term.ImageFitTile,
+				},
+			},
+		},
+		{
+			name: "a focus key alone styles only the focused window",
+			wm: map[string]any{
+				"focus_background_attr": map[string]any{"bg": "navy"},
+			},
+			wantFocus: &tcomponent.WindowBackground{Attr: term.Attributes{Bg: navy}},
+		},
+		{
+			name: "an unknown fit is reported",
+			wm: map[string]any{"background_graphics": map[string]any{
+				"center": "file:///panel/center.png", "fit": "contain",
+			}},
+			want: tcomponent.WindowBackground{
+				Graphics: tcomponent.BackgroundGraphics{Center: "file:///panel/center.png"},
+			},
+			wantError: "window_manager.background_graphics.fit",
+		},
+		{
+			name: "an invalid URI is reported",
+			wm: map[string]any{"focus_background_graphics": map[string]any{
+				"center": "ftp://example.com/x.png",
+			}},
+			wantFocus: &tcomponent.WindowBackground{},
+			wantError: "window_manager.focus_background_graphics",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &ideConfig{cfg: map[string]any{
+				"browser": map[string]any{"window_manager": tc.wm},
+			}, errors: map[string]error{}}
+
+			wmCfg := cfg.windowManagerConfig()
+			assert.Equal(t, tc.want, wmCfg.Background)
+			assert.Equal(t, tc.wantFocus, wmCfg.FocusBackground)
+			if tc.wantError == "" {
+				assert.Empty(t, cfg.errors)
+			} else {
+				assert.Len(t, cfg.errors, 1)
+				assert.Contains(t, cfg.errors, tc.wantError)
+			}
+		})
+	}
+}
+
 func TestConfigWindowBarGraphics(t *testing.T) {
 	def := handler.DefaultWindowManagerConfig().WindowBarCharSet
 	cases := []struct {
@@ -3136,6 +3550,29 @@ func TestConfigWindowBarGraphics(t *testing.T) {
 				"window_manager.window_bar_charset.graphics.outset": config.ErrInvalidType.Error(),
 			},
 		},
+		{
+			name: "a corner width widens the ends",
+			charset: map[string]any{"graphics": map[string]any{
+				"left": "file:///bar/left.png", "corner_width": 2,
+			}},
+			want: tcomponent.WindowBarCharSet{
+				Left: def.Left, Horizontal: def.Horizontal, Right: def.Right,
+				Graphics: tcomponent.WindowBarGraphics{Left: "file:///bar/left.png", CornerWidth: 2},
+			},
+		},
+		{
+			name: "an invalid corner width is reported and skipped",
+			charset: map[string]any{"graphics": map[string]any{
+				"left": "file:///bar/left.png", "corner_width": -1,
+			}},
+			want: tcomponent.WindowBarCharSet{
+				Left: def.Left, Horizontal: def.Horizontal, Right: def.Right,
+				Graphics: tcomponent.WindowBarGraphics{Left: "file:///bar/left.png"},
+			},
+			wantError: map[string]string{
+				"window_manager.window_bar_charset.graphics.corner_width": "expected 0 or more cells, got -1",
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3158,7 +3595,7 @@ func TestConfigWindowBarGraphics(t *testing.T) {
 
 func TestLoadEmbededConfig(t *testing.T) {
 	var cfg ideConfig
-	err := loadConfig(&cfg, "nonExistent", nil,
+	err := loadConfig(&cfg, "nonExistent", "", nil,
 		DefaultConfig{src: "config = {}"},
 		sounds.Silent, term.ScheduleNextTick)
 	require.NoError(t, err)
@@ -3334,6 +3771,28 @@ func TestConfigHUDStyle(t *testing.T) {
 			wantURIs: []string{"file:///bar/hover.png", "file:///bar/middle.png"},
 		},
 		{
+			name: "window backgrounds and the focus scroll bar",
+			cfg: map[string]any{"browser": map[string]any{"window_manager": map[string]any{
+				"background_graphics": map[string]any{"center": "file:///panel/normal.png"},
+				"focus_background_graphics": map[string]any{
+					"topleft": "file:///panel/focused-tl.png",
+				},
+				"focus_scroll_bar_charset": map[string]any{"graphics": map[string]any{
+					"middle_char":       "file:///bar/focused.png",
+					"hover_middle_char": "file:///bar/focused-hover.png",
+				}},
+			}}},
+			check: func(t *testing.T, s hudStyle) {
+				wm := s.browser.WindowManager
+				require.NotNil(t, wm.FocusBackground)
+				assert.Equal(t, "file:///panel/normal.png", wm.FocusBackground.Graphics.Center)
+			},
+			wantURIs: []string{
+				"file:///bar/focused-hover.png", "file:///bar/focused.png",
+				"file:///panel/focused-tl.png", "file:///panel/normal.png",
+			},
+		},
+		{
 			name: "window bar",
 			cfg: map[string]any{"browser": map[string]any{"window_manager": map[string]any{
 				"close_icon":      "x",
@@ -3409,11 +3868,12 @@ func TestConfigHUDStyle(t *testing.T) {
 				"focus_tab_highlight_char": "▔",
 				"hover_tab_attr":           map[string]any{"fg": "white", "flags": "bold"},
 				"tab_images": map[string]any{
-					"focus":     map[string]any{"middle": "file:///tab/focus.png"},
-					"non_focus": map[string]any{"left": "file:///tab/l.png", "right": "file:///tab/r.png"},
-					"hover":     map[string]any{"middle": "file:///tab/hover.png"},
-					"pressed":   map[string]any{"middle": "file:///tab/pressed.png"},
-					"outset":    map[string]any{"sides": 1},
+					"focus":        map[string]any{"middle": "file:///tab/focus.png"},
+					"focus_window": map[string]any{"middle": "file:///tab/window.png"},
+					"non_focus":    map[string]any{"left": "file:///tab/l.png", "right": "file:///tab/r.png"},
+					"hover":        map[string]any{"middle": "file:///tab/hover.png"},
+					"pressed":      map[string]any{"middle": "file:///tab/pressed.png"},
+					"outset":       map[string]any{"sides": 1},
 				},
 				"focus_tab_highlight_graphics": map[string]any{
 					"mode": "overlay", "horizontal": "file:///tab/hl.png", "right": "file:///tab/r.png",
@@ -3429,12 +3889,15 @@ func TestConfigHUDStyle(t *testing.T) {
 					FocusTabHighlightAttr: term.Attributes{Fg: term.ColorPurple},
 					FocusTabHighlightChar: '▔',
 					HoverTabAttr:          term.Attributes{Fg: term.ColorWhite, Attrs: term.AttrBold},
-					Images: browser.PromptImages{
-						Idle:     browser.PromptButtonImage{Left: "file:///tab/l.png", Right: "file:///tab/r.png"},
-						Selected: browser.PromptButtonImage{Middle: "file:///tab/focus.png"},
-						Hover:    browser.PromptButtonImage{Middle: "file:///tab/hover.png"},
-						Pressed:  browser.PromptButtonImage{Middle: "file:///tab/pressed.png"},
-						Outset:   component.ButtonOutset{Sides: 1},
+					Images: browser.TabImages{
+						PromptImages: browser.PromptImages{
+							Idle:     browser.PromptButtonImage{Left: "file:///tab/l.png", Right: "file:///tab/r.png"},
+							Selected: browser.PromptButtonImage{Middle: "file:///tab/focus.png"},
+							Hover:    browser.PromptButtonImage{Middle: "file:///tab/hover.png"},
+							Pressed:  browser.PromptButtonImage{Middle: "file:///tab/pressed.png"},
+							Outset:   component.ButtonOutset{Sides: 1},
+						},
+						FocusWindow: browser.PromptButtonImage{Middle: "file:///tab/window.png"},
 					},
 					HighlightGraphics: tcomponent.LineGraphics{
 						Middle: "file:///tab/hl.png", End: "file:///tab/r.png", Overlay: true,
@@ -3445,6 +3908,7 @@ func TestConfigHUDStyle(t *testing.T) {
 			wantURIs: []string{
 				"file:///tab/focus.png", "file:///tab/hl.png", "file:///tab/hover.png",
 				"file:///tab/l.png", "file:///tab/pressed.png", "file:///tab/r.png",
+				"file:///tab/window.png",
 			},
 		},
 		{
@@ -3453,17 +3917,42 @@ func TestConfigHUDStyle(t *testing.T) {
 				"focus": map[string]any{"middle": "file:///tab/focus.png"},
 			}}},
 			check: func(t *testing.T, s hudStyle) {
-				assert.Equal(t, browser.PromptImages{
+				assert.Equal(t, browser.TabImages{PromptImages: browser.PromptImages{
 					Selected: browser.PromptButtonImage{Middle: "file:///tab/focus.png"},
-				}, s.browser.Tabs.Images)
+				}}, s.browser.Tabs.Images)
 			},
 			wantURIs: []string{"file:///tab/focus.png"},
+		},
+		{
+			name: "only focus_window tab images",
+			cfg: map[string]any{"browser": map[string]any{"tab_images": map[string]any{
+				"focus_window": map[string]any{"middle": "file:///tab/window.png"},
+				"outset":       map[string]any{"top": 1},
+			}}},
+			check: func(t *testing.T, s hudStyle) {
+				assert.Equal(t, browser.TabImages{
+					PromptImages: browser.PromptImages{Outset: component.ButtonOutset{Top: 1}},
+					FocusWindow:  browser.PromptButtonImage{Middle: "file:///tab/window.png"},
+				}, s.browser.Tabs.Images)
+			},
+			wantURIs: []string{"file:///tab/window.png"},
 		},
 		{
 			name: "an invalid tab image draws no tab images",
 			cfg: map[string]any{"browser": map[string]any{"tab_images": map[string]any{
 				"focus":     map[string]any{"middle": "ftp://example.com/focus.png"},
 				"non_focus": map[string]any{"middle": "file:///tab/idle.png"},
+			}}},
+			check: func(t *testing.T, s hudStyle) {
+				assert.True(t, s.browser.Tabs.Images.Empty())
+			},
+			wantErr: "browser.tab_images",
+		},
+		{
+			name: "an invalid focus_window image draws no tab images",
+			cfg: map[string]any{"browser": map[string]any{"tab_images": map[string]any{
+				"focus":        map[string]any{"middle": "file:///tab/focus.png"},
+				"focus_window": map[string]any{"middle": "ftp://example.com/window.png"},
 			}}},
 			check: func(t *testing.T, s hudStyle) {
 				assert.True(t, s.browser.Tabs.Images.Empty())
@@ -3499,10 +3988,11 @@ func TestConfigHUDStyle(t *testing.T) {
 				"workspace": map[string]any{
 					"focus_tab_highlight_char": "",
 					"tab_images": map[string]any{
-						"focus":     map[string]any{"middle": "file:///ws/focus.png"},
-						"non_focus": map[string]any{"middle": "file:///ws/idle.png"},
-						"hover":     map[string]any{"middle": "file:///ws/hover.png"},
-						"outset":    map[string]any{"sides": 1},
+						"focus":        map[string]any{"middle": "file:///ws/focus.png"},
+						"focus_window": map[string]any{"middle": "file:///ws/window.png"},
+						"non_focus":    map[string]any{"middle": "file:///ws/idle.png"},
+						"hover":        map[string]any{"middle": "file:///ws/hover.png"},
+						"outset":       map[string]any{"sides": 1},
 					},
 					"focus_tab_highlight_graphics": map[string]any{
 						"left": "file:///ws/hl-l.png", "horizontal": "file:///ws/hl.png",
@@ -3518,11 +4008,14 @@ func TestConfigHUDStyle(t *testing.T) {
 					nonFocusTabIconAttr: term.Attributes{Fg: term.ColorBlue},
 					highlightAttr:       term.Attributes{Fg: term.ColorPurple},
 					hoverAttr:           term.Attributes{Fg: term.ColorWhite},
-					images: browser.PromptImages{
-						Idle:     browser.PromptButtonImage{Middle: "file:///ws/idle.png"},
-						Selected: browser.PromptButtonImage{Middle: "file:///ws/focus.png"},
-						Hover:    browser.PromptButtonImage{Middle: "file:///ws/hover.png"},
-						Outset:   component.ButtonOutset{Sides: 1},
+					images: browser.TabImages{
+						PromptImages: browser.PromptImages{
+							Idle:     browser.PromptButtonImage{Middle: "file:///ws/idle.png"},
+							Selected: browser.PromptButtonImage{Middle: "file:///ws/focus.png"},
+							Hover:    browser.PromptButtonImage{Middle: "file:///ws/hover.png"},
+							Outset:   component.ButtonOutset{Sides: 1},
+						},
+						FocusWindow: browser.PromptButtonImage{Middle: "file:///ws/window.png"},
 					},
 					highlight: tcomponent.LineGraphics{
 						Start: "file:///ws/hl-l.png", Middle: "file:///ws/hl.png",
@@ -3535,6 +4028,7 @@ func TestConfigHUDStyle(t *testing.T) {
 			wantURIs: []string{
 				"file:///tab/focus.png", "file:///ws/focus.png", "file:///ws/hl-l.png",
 				"file:///ws/hl.png", "file:///ws/hover.png", "file:///ws/idle.png",
+				"file:///ws/window.png",
 			},
 		},
 		{
@@ -3573,9 +4067,6 @@ func TestConfigHUDStyle(t *testing.T) {
 				"marker":          "┃",
 				"images":          map[string]any{"idle": map[string]any{"middle": "file:///inbox/idle.png"}},
 				"marker_graphics": map[string]any{"vertical": "file:///inbox/marker.png"},
-				"divider_charset": map[string]any{"graphics": map[string]any{
-					"top": "file:///inbox/top.png", "vertical": "file:///inbox/divider.png",
-				}},
 				"progress_bar_graphics": map[string]any{
 					"filled": "file:///inbox/filled.png", "empty": "file:///inbox/empty.png",
 				},
@@ -3585,19 +4076,21 @@ func TestConfigHUDStyle(t *testing.T) {
 				assert.Equal(t, "file:///inbox/idle.png", s.statusInbox.Images.Idle.Middle)
 			},
 			wantURIs: []string{
-				"file:///inbox/divider.png", "file:///inbox/empty.png", "file:///inbox/filled.png",
-				"file:///inbox/idle.png", "file:///inbox/marker.png", "file:///inbox/top.png",
+				"file:///inbox/empty.png", "file:///inbox/filled.png",
+				"file:///inbox/idle.png", "file:///inbox/marker.png",
 			},
 		},
 		{
 			name: "wallpaper",
 			cfg: map[string]any{"workspace": map[string]any{
 				"wallpaper_ascii":           "art",
+				"wallpaper_attr":            map[string]any{"fg": "yellow", "bg": "red", "flags": "bold"},
 				"wallpaper_background_attr": map[string]any{"bg": "navy"},
 			}},
 			check: func(t *testing.T, s hudStyle) {
 				wallpaper := s.browser.Wallpaper
-				assert.Equal(t, term.ColorNavy, wallpaper.BackgroundAttr.Bg)
+				assert.Equal(t, term.Attributes{}, wallpaper.BackgroundAttr,
+					"the text draws its own background")
 				comp := wallpaper.NewComponent()
 				comp.Resize(3, 1)
 				w := cell.NewBufferWriter(context.Background(), 3, 1)
@@ -3605,6 +4098,8 @@ func TestConfigHUDStyle(t *testing.T) {
 				var drawn []rune
 				for _, c := range w.RawCells()[0] {
 					drawn = append(drawn, c.Ch)
+					assert.Equal(t, term.Attributes{Fg: term.ColorYellow, Bg: term.ColorNavy, Attrs: term.AttrBold},
+						c.Attributes(), "the text keeps its attributes on the background's colour")
 				}
 				assert.Equal(t, "art", string(drawn))
 			},
@@ -3628,7 +4123,45 @@ func TestConfigHUDStyle(t *testing.T) {
 				assert.Equal(t, time.Hour, images[0].TTL)
 				assert.Equal(t, "file:///bar/b.png", images[1].URI)
 				assert.Equal(t, template.DefaultImageTTL, images[1].TTL)
+				assert.Nil(t, s.statusBar.Focus)
 			},
+		},
+		{
+			name: "a status bar focus block",
+			cfg: map[string]any{"editor": map[string]any{"status_bar": map[string]any{
+				"layout":                `{{ .Status }}{{ .Image | src "file:///bar/a.png" }}`,
+				"background_attr":       map[string]any{"bg": "navy"},
+				"foreground_error_attr": map[string]any{"fg": "red"},
+				"focus": map[string]any{
+					"layout":          `<{{ .Status }}>{{ .Image | src "file:///bar/focus.png" }}`,
+					"background_attr": map[string]any{"bg": "blue"},
+				},
+			}}},
+			check: func(t *testing.T, s hudStyle) {
+				assert.Equal(t, term.ColorNavy, s.statusBar.BackgroundColor)
+				require.NotNil(t, s.statusBar.Focus)
+				focus := s.statusBar.Focus
+				assert.Equal(t, term.ColorBlue, focus.BackgroundColor)
+				assert.Equal(t, term.ColorRed, focus.ErrorColor, "the focus style inherits what it leaves out")
+				require.Len(t, focus.Layout, 2)
+				assert.Equal(t, "<%s>", focus.Layout[0].Template)
+				assert.Nil(t, focus.Focus)
+				images := s.statusBarImages()
+				require.Len(t, images, 2)
+				assert.Equal(t, "file:///bar/a.png", images[0].URI)
+				assert.Equal(t, "file:///bar/focus.png", images[1].URI)
+			},
+		},
+		{
+			name: "a status bar focus layout that does not parse",
+			cfg: map[string]any{"editor": map[string]any{"status_bar": map[string]any{
+				"focus": map[string]any{"layout": `{{ .Nope }}`},
+			}}},
+			check: func(t *testing.T, s hudStyle) {
+				require.NotNil(t, s.statusBar.Focus)
+				assert.Nil(t, s.statusBar.Focus.Layout)
+			},
+			wantErr: "editor.status_bar.focus.layout",
 		},
 		{
 			name: "a status bar layout that does not parse",
@@ -3705,6 +4238,25 @@ func TestConfigHUDStyle(t *testing.T) {
 				}, n.ProgressRunes.Graphics)
 			},
 			wantURIs: []string{"file:///noti/br.png", "file:///noti/start.png", "file:///noti/tl.png"},
+		},
+		{
+			name: "the program status inbox and its focus style",
+			cfg: map[string]any{"program_status": map[string]any{
+				"images":          map[string]any{"idle": map[string]any{"middle": "file:///inbox/idle.png"}},
+				"marker_graphics": map[string]any{"vertical": "file:///inbox/marker.png"},
+				"focus": map[string]any{
+					"images":                map[string]any{"selected": map[string]any{"middle": "file:///inbox/focus.png"}},
+					"progress_bar_graphics": map[string]any{"filled": "file:///inbox/filled.png"},
+				},
+			}},
+			check: func(t *testing.T, s hudStyle) {
+				require.NotNil(t, s.statusInbox.Focus)
+				assert.Equal(t, "file:///inbox/marker.png", s.statusInbox.Focus.MarkerGraphics.Middle)
+			},
+			wantURIs: []string{
+				"file:///inbox/filled.png", "file:///inbox/focus.png", "file:///inbox/idle.png",
+				"file:///inbox/marker.png",
+			},
 		},
 		{
 			name: "an invalid notification progress image keeps the default progress",
@@ -3826,7 +4378,7 @@ func TestShellMaxHistoryFromConfig(t *testing.T) {
 	require.NoError(t, f.Close())
 
 	var cfg ideConfig
-	err = loadConfig(&cfg, f.Name(), nil,
+	err = loadConfig(&cfg, f.Name(), "", nil,
 		DefaultConfig{src: "config = {}"},
 		sounds.Silent, term.ScheduleNextTick)
 	require.NoError(t, err)
@@ -3847,7 +4399,7 @@ func TestShellModalStartInsertFromConfig(t *testing.T) {
 	require.NoError(t, f.Close())
 
 	var cfg ideConfig
-	err = loadConfig(&cfg, f.Name(), nil,
+	err = loadConfig(&cfg, f.Name(), "", nil,
 		DefaultConfig{src: "config = {}"},
 		sounds.Silent, term.ScheduleNextTick)
 	require.NoError(t, err)
@@ -3868,7 +4420,7 @@ func TestShellModalStartInsertDefaultsTrue(t *testing.T) {
 	require.NoError(t, f.Close())
 
 	var cfg ideConfig
-	err = loadConfig(&cfg, f.Name(), nil,
+	err = loadConfig(&cfg, f.Name(), "", nil,
 		DefaultConfig{src: "config = {}"},
 		sounds.Silent, term.ScheduleNextTick)
 	require.NoError(t, err)
@@ -3889,7 +4441,7 @@ func TestConsolePromptFromConfig(t *testing.T) {
 	require.NoError(t, f.Close())
 
 	var cfg ideConfig
-	err = loadConfig(&cfg, f.Name(), nil,
+	err = loadConfig(&cfg, f.Name(), "", nil,
 		DefaultConfig{src: "config = {}"},
 		sounds.Silent, term.ScheduleNextTick)
 	require.NoError(t, err)
@@ -3911,7 +4463,7 @@ func TestConsolePromptDefaultsEmpty(t *testing.T) {
 	require.NoError(t, f.Close())
 
 	var cfg ideConfig
-	err = loadConfig(&cfg, f.Name(), nil,
+	err = loadConfig(&cfg, f.Name(), "", nil,
 		DefaultConfig{src: "config = {}"},
 		sounds.Silent, term.ScheduleNextTick)
 	require.NoError(t, err)
@@ -3969,7 +4521,7 @@ command:
 	require.NoError(t, err)
 
 	var cfg ideConfig
-	err = loadConfig(&cfg, f.Name(), nil,
+	err = loadConfig(&cfg, f.Name(), "", nil,
 		DefaultConfig{src: "config = {}"},
 		sounds.Silent, term.ScheduleNextTick)
 	require.Error(t, err)
@@ -3990,7 +4542,7 @@ editor:
 	require.NoError(t, err)
 
 	var cfg ideConfig
-	err = loadConfig(&cfg, f.Name(), nil,
+	err = loadConfig(&cfg, f.Name(), "", nil,
 		DefaultConfig{src: "config = {}"},
 		sounds.Silent, term.ScheduleNextTick)
 	require.NoError(t, err)
@@ -4009,7 +4561,7 @@ editor:
 	require.NoError(t, err)
 
 	var cfg ideConfig
-	err = loadConfig(&cfg, f.Name(), nil,
+	err = loadConfig(&cfg, f.Name(), "", nil,
 		DefaultConfig{src: "config = {}"},
 		sounds.Silent, term.ScheduleNextTick)
 	require.NoError(t, err)
@@ -4043,7 +4595,7 @@ func TestEditorSwapDir(t *testing.T) {
 			require.NoError(t, err)
 
 			var cfg ideConfig
-			err = loadConfig(&cfg, f.Name(), nil,
+			err = loadConfig(&cfg, f.Name(), "", nil,
 				DefaultConfig{src: "config = {}"},
 				sounds.Silent, term.ScheduleNextTick)
 			require.NoError(t, err)
@@ -4072,7 +4624,7 @@ editor:
 	require.NoError(t, err)
 
 	var cfg ideConfig
-	err = loadConfig(&cfg, f.Name(), nil,
+	err = loadConfig(&cfg, f.Name(), "", nil,
 		DefaultConfig{src: "config = {}"},
 		sounds.Silent, term.ScheduleNextTick)
 	require.NoError(t, err)
@@ -4656,6 +5208,7 @@ func TestSearchConfig(t *testing.T) {
 	defaults := ideConfig{cfg: map[string]any{}, errors: map[string]error{}}
 	assert.False(t, defaults.workspaceSearch(), "semantic indexing is off by default")
 	assert.True(t, defaults.workspaceRegexSearch(), "regexp indexing remains on by default")
+	assert.True(t, defaults.workspaceSymbolsSearch(), "symbols indexing is on by default")
 	assert.Equal(t, llmsearch.DefaultConfig(), defaults.searchConfig())
 
 	c := ideConfig{cfg: map[string]any{
@@ -4696,24 +5249,24 @@ func TestWorkspaceSearchIndexingConfig(t *testing.T) {
 		search   map[string]any
 		semantic bool
 		regexp   bool
+		symbols  bool
 	}{
-		{"defaults", nil, false, true},
-		{"regexp enabled", map[string]any{"regex_enabled": true}, false, true},
-		{"semantic disabled", map[string]any{"regex_enabled": true, "semantic_enabled": false}, false, true},
-		{"semantic enabled", map[string]any{"semantic_enabled": true}, true, true},
-		{"semantic only", map[string]any{"regex_enabled": false, "semantic_enabled": true}, true, false},
-		{"all disabled", map[string]any{"regex_enabled": false, "semantic_enabled": false}, false, false},
+		{"defaults", nil, false, true, true},
+		{"regexp enabled", map[string]any{"regex_enabled": true}, false, true, true},
+		{"semantic disabled", map[string]any{"regex_enabled": true, "semantic_enabled": false}, false, true, true},
+		{"semantic enabled", map[string]any{"semantic_enabled": true}, true, true, true},
+		{"semantic only", map[string]any{"regex_enabled": false, "semantic_enabled": true}, true, false, true},
+		{"symbols disabled", map[string]any{"symbols_enabled": false}, false, true, false},
+		{"all disabled", map[string]any{"regex_enabled": false, "semantic_enabled": false, "symbols_enabled": false}, false, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			c := ideConfig{cfg: map[string]any{
-				"workspace": map[string]any{"symboldb": true},
-			}, errors: map[string]error{}}
+			c := ideConfig{cfg: map[string]any{}, errors: map[string]error{}}
 			if tt.search != nil {
 				c.cfg["search"] = tt.search
 			}
 			assert.Equal(t, tt.semantic, c.workspaceSearch())
 			assert.Equal(t, tt.regexp, c.workspaceRegexSearch())
-			assert.True(t, c.workspaceSymbolDB(), "search settings do not disable symbol indexing")
+			assert.Equal(t, tt.symbols, c.workspaceSymbolsSearch())
 			assert.Empty(t, c.errors)
 		})
 	}
@@ -4786,4 +5339,680 @@ func TestTerminalConfigShellCursorKeys(t *testing.T) {
 			assert.Equal(t, tc.want, cfg.terminalConfig().ShellCursorKeys)
 		})
 	}
+}
+
+// shadedWallpaper draws a wallpaper of 20x4 cells once on dev, and once
+// where shaders cannot run, returning the render and what the fallback
+// drew.
+func shadedWallpaper(
+	t *testing.T, w browser.Wallpaper, dev *gshadertest.Device,
+) (call gshadertest.Call, comp *gshader.Component, fallback string) {
+	t.Helper()
+	const width, height = 20, 4
+	c := w.NewComponent()
+	comp, ok := c.(*gshader.Component)
+	require.True(t, ok, "a %T", c)
+	t.Cleanup(func() { _ = comp.Close() })
+	comp.Resize(width, height)
+	gw := &gshadertest.Writer{Ctx: dev.Context(context.Background())}
+	comp.Draw(gw)
+	require.Len(t, dev.Calls, 1)
+	require.Len(t, gw.Images, 1, "the shader is placed")
+
+	sw := term.NewStringWriter(width, height)
+	comp.Draw(sw)
+	require.NoError(t, sw.Flush())
+	return dev.Calls[0], comp, strings.Join(strings.Fields(sw.String()), "")
+}
+
+func configErrs(errors map[string]error) map[string]string {
+	errs := map[string]string{}
+	for key, err := range errors {
+		errs[key] = err.Error()
+	}
+	return errs
+}
+
+func TestConfigIconsLeavesTheConfigUntouched(t *testing.T) {
+	cfg := ideConfig{cfg: map[string]any{"browser": map[string]any{"icons": map[string]any{
+		"default": "d", "terminal": "t", "console": "c", "directory": "D",
+		"open_directory": "O", ".go": "g",
+	}}}, errors: map[string]error{}}
+	before := copyConfigValue(cfg.cfg)
+	want := text.IconSet{
+		Default: 'd', Terminal: 't', Shell: 'c', Directory: 'D', OpenDirectory: 'O',
+		Extensions: map[string]rune{".go": 'g'},
+	}
+	assert.Equal(t, want, cfg.icons())
+	assert.Equal(t, want, cfg.icons(), "a second read sees the same icons")
+	assert.Equal(t, before, cfg.cfg)
+	assert.Empty(t, cfg.errors)
+}
+
+func TestConfigWallpaperShader(t *testing.T) {
+	still, err := filepath.Abs("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	animation, err := filepath.Abs("testdata/wallpaper_animation.kage")
+	require.NoError(t, err)
+	bad := filepath.Join(t.TempDir(), "bad.kage")
+	require.NoError(t, os.WriteFile(bad, []byte("package main\n\nfunc Fragment() {}\n"), 0o644))
+	white := filepath.Join(t.TempDir(), "white.png")
+	f, err := os.Create(white)
+	require.NoError(t, err)
+	require.NoError(t, png.Encode(f, image.NewGray(image.Rect(0, 0, 1, 1))))
+	require.NoError(t, f.Close())
+
+	logo := Logo{
+		Wallpaper: browser.Wallpaper{NewComponent: func() browser.ComponentCloser {
+			return browser.NopCloser(component.NewString("logo"))
+		}},
+		ShaderFPS: 1,
+	}
+	defaults := func(name string, set gshader.Uniforms) gshader.Uniforms {
+		b, ok := kageshader.Lookup(name)
+		require.True(t, ok, name)
+		maps.Copy(b.Uniforms, set)
+		return b.Uniforms
+	}
+	tests := []struct {
+		name      string
+		workspace map[string]any
+		// wantShader is the file the shader runs, empty when it shows
+		// another wallpaper.
+		wantShader   string
+		wantUniforms gshader.Uniforms
+		wantTotal    float32
+		wantAnimated bool
+		wantFallback string
+		wantErrs     map[string]string
+	}{
+		{
+			name:         "a still from a path",
+			workspace:    map[string]any{"wallpaper_shader": still, "wallpaper_ascii": "art"},
+			wantShader:   "wallpaper_still.kage",
+			wantUniforms: gshader.Uniforms{},
+			wantTotal:    1,
+			wantFallback: "art",
+		},
+		{
+			name:         "an animation loops for 10s at 30 fps",
+			workspace:    map[string]any{"wallpaper_shader": animation},
+			wantShader:   "wallpaper_animation.kage",
+			wantUniforms: gshader.Uniforms{},
+			wantTotal:    300,
+			wantAnimated: true,
+			wantFallback: "logo",
+		},
+		{
+			name: "a section",
+			workspace: map[string]any{"wallpaper_shader": map[string]any{
+				"shader": animation, "fps": 12, "duration": "2s",
+				"uniforms": map[string]any{"Tint": "red"},
+			}},
+			wantShader:   "wallpaper_animation.kage",
+			wantUniforms: gshader.Uniforms{"Tint": term.ColorRed},
+			wantTotal:    24,
+			wantAnimated: true,
+			wantFallback: "logo",
+		},
+		{
+			name: "an animation that is told not to animate",
+			workspace: map[string]any{"wallpaper_shader": map[string]any{
+				"shader": animation, "animate": false,
+			}},
+			wantShader:   "wallpaper_animation.kage",
+			wantUniforms: gshader.Uniforms{},
+			wantTotal:    1,
+			wantFallback: "logo",
+		},
+		{
+			name: "uniforms converted by their declared type",
+			workspace: map[string]any{"wallpaper_shader": map[string]any{
+				"shader": still, "seed": 7,
+				"uniforms": map[string]any{
+					"Tint": "#102030", "Bands": int64(4), "Stops": []any{0.25, 1},
+					"Background": "default",
+				},
+			}},
+			wantShader: "wallpaper_still.kage",
+			wantUniforms: gshader.Uniforms{
+				"Seed": float32(7), "Tint": term.NewHexColor(0x102030), "Bands": 4,
+				"Stops": []float32{0.25, 1}, "Background": term.ColorDefault,
+			},
+			wantTotal:    1,
+			wantFallback: "logo",
+		},
+		{
+			name: "invalid section keys keep their defaults",
+			workspace: map[string]any{"wallpaper_shader": map[string]any{
+				"shader": animation, "fps": 0, "duration": "-1s", "animate": "yes", "seed": 1.5,
+				"uniforms": map[string]any{
+					"Tint": "mauvish", "Progress": 1, "Missing": 1, "Resolution": []any{1, 2, 3},
+				},
+			}},
+			wantShader:   "wallpaper_animation.kage",
+			wantUniforms: gshader.Uniforms{},
+			wantTotal:    300,
+			wantAnimated: true,
+			wantFallback: "logo",
+			wantErrs: map[string]string{
+				"workspace.wallpaper_shader.fps":                 "must be a number of frames per second from 1 to 120",
+				"workspace.wallpaper_shader.duration":            `must be a positive duration, such as "10s"`,
+				"workspace.wallpaper_shader.animate":             "type is invalid",
+				"workspace.wallpaper_shader.seed":                `must be a whole number or "random"`,
+				"workspace.wallpaper_shader.uniforms.Tint":       `unknown colour "mauvish"`,
+				"workspace.wallpaper_shader.uniforms.Progress":   "is set from the time",
+				"workspace.wallpaper_shader.uniforms.Missing":    "wallpaper_animation.kage declares no uniform Missing",
+				"workspace.wallpaper_shader.uniforms.Resolution": "wallpaper_animation.kage: uniform Resolution: a vec2 takes 2 values, got 3",
+			},
+		},
+		{
+			name: "a whole-number seed",
+			workspace: map[string]any{"wallpaper_shader": map[string]any{
+				"shader": still, "seed": "often",
+			}},
+			wantShader:   "wallpaper_still.kage",
+			wantUniforms: gshader.Uniforms{},
+			wantTotal:    1,
+			wantFallback: "logo",
+			wantErrs: map[string]string{
+				"workspace.wallpaper_shader.seed": `must be a whole number or "random"`,
+			},
+		},
+		{
+			name:         "over a picture, which it falls back to",
+			workspace:    map[string]any{"wallpaper_shader": still, "wallpaper_image": white},
+			wantShader:   "wallpaper_still.kage",
+			wantUniforms: gshader.Uniforms{},
+			wantTotal:    1,
+		},
+		{
+			name:         "a built-in shader by name",
+			workspace:    map[string]any{"wallpaper_shader": "plasma"},
+			wantShader:   "plasma.kage",
+			wantUniforms: defaults("plasma", nil),
+			wantTotal:    300,
+			wantAnimated: true,
+			wantFallback: "logo",
+		},
+		{
+			name:         "a built-in still",
+			workspace:    map[string]any{"wallpaper_shader": "gradient"},
+			wantShader:   "gradient.kage",
+			wantUniforms: defaults("gradient", nil),
+			wantTotal:    1,
+			wantFallback: "logo",
+		},
+		{
+			name: "a built-in's uniforms over its defaults",
+			workspace: map[string]any{"wallpaper_shader": map[string]any{
+				"shader": "noise", "seed": 3, "uniforms": map[string]any{"To": "red", "Scale": 5},
+			}},
+			wantShader: "noise.kage",
+			wantUniforms: defaults("noise", gshader.Uniforms{
+				"Seed": float32(3), "To": term.ColorRed, "Scale": float32(5),
+			}),
+			wantTotal:    300,
+			wantAnimated: true,
+			wantFallback: "logo",
+		},
+		{
+			name:      "an unknown built-in",
+			workspace: map[string]any{"wallpaper_shader": "sparkles", "wallpaper_ascii": "art"},
+			wantErrs: map[string]string{
+				"workspace.wallpaper_shader": `no built-in shader "sparkles", only blaze, gradient, inferno, ` +
+					`noise and plasma; a file must end in .kage`,
+			},
+		},
+		{
+			name:      "an empty shader shows the next wallpaper",
+			workspace: map[string]any{"wallpaper_shader": map[string]any{"shader": ""}, "wallpaper_ascii": "art"},
+		},
+		{
+			name:      "a missing file",
+			workspace: map[string]any{"wallpaper_shader": "/nonexistent.kage", "wallpaper_ascii": "art"},
+			wantErrs: map[string]string{
+				"workspace.wallpaper_shader": "read shader: open /nonexistent.kage: no such file or directory",
+			},
+		},
+		{
+			name:      "a file that is not a shader",
+			workspace: map[string]any{"wallpaper_shader": bad, "wallpaper_ascii": "art"},
+			wantErrs: map[string]string{
+				"workspace.wallpaper_shader": "bad.kage: missing the //kage:unit pixels directive",
+			},
+		},
+		{
+			name:      "neither a path nor a section",
+			workspace: map[string]any{"wallpaper_shader": 42, "wallpaper_ascii": "art"},
+			wantErrs: map[string]string{
+				"workspace.wallpaper_shader": "must name a built-in shader or a .kage file, or be a section with its shader",
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &ideConfig{
+				cfg:    map[string]any{"workspace": tc.workspace},
+				errors: map[string]error{},
+				logo:   &logo,
+			}
+			wallpaper := cfg.wallpaper()
+			wantErrs := tc.wantErrs
+			if wantErrs == nil {
+				wantErrs = map[string]string{}
+			}
+			assert.Equal(t, wantErrs, configErrs(cfg.errors))
+			if tc.wantShader == "" {
+				_, ok := wallpaper.NewComponent().(*gshader.Component)
+				assert.False(t, ok, "shows another wallpaper")
+				return
+			}
+			assert.Zero(t, cfg.intro().fps, "a shader replaces the logo's intro")
+			call, comp, fallback := shadedWallpaper(t, wallpaper, &gshadertest.Device{})
+			run, ok := call.Node.(gshader.RunNode)
+			require.True(t, ok, gshadertest.Format(call.Node))
+			assert.Equal(t, tc.wantShader, run.Program.Name())
+			assert.Equal(t, image.Pt(20, 4), call.Size)
+			assert.Equal(t, tc.wantTotal, run.Uniforms[gshader.UniformTotal])
+			for _, builtin := range []string{gshader.UniformFrame, gshader.UniformTotal, gshader.UniformProgress} {
+				delete(run.Uniforms, builtin)
+			}
+			assert.Equal(t, tc.wantUniforms, run.Uniforms)
+			assert.Equal(t, tc.wantAnimated, !comp.Done())
+			assert.Equal(t, tc.wantFallback, fallback, "the terminal shows the rest of the chain")
+		})
+	}
+}
+
+func TestConfigWallpaperShaderRandomSeed(t *testing.T) {
+	still, err := filepath.Abs("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	seeds := map[float32]bool{}
+	for range 10 {
+		cfg := &ideConfig{
+			cfg: map[string]any{"workspace": map[string]any{
+				"wallpaper_shader": map[string]any{"shader": still, "seed": "random"},
+			}},
+			errors: map[string]error{},
+		}
+		call, _, _ := shadedWallpaper(t, cfg.wallpaper(), &gshadertest.Device{})
+		require.Empty(t, cfg.errors)
+		seed, ok := gshadertest.Uniform(t, call.Node, gshader.UniformSeed).(float32)
+		require.True(t, ok)
+		seeds[seed] = true
+	}
+	assert.Greater(t, len(seeds), 1, "each load picks a seed")
+}
+
+func TestConfigWallpaperShaderImages(t *testing.T) {
+	images, err := filepath.Abs("testdata/wallpaper_images.kage")
+	require.NoError(t, err)
+	still, err := filepath.Abs("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	// wide writes a PNG of width pixels, which tell the inputs apart.
+	wide := func(width int) string {
+		path := filepath.Join(dir, fmt.Sprintf("%d.png", width))
+		f, err := os.Create(path)
+		require.NoError(t, err)
+		require.NoError(t, png.Encode(f, image.NewGray(image.Rect(0, 0, width, 1))))
+		require.NoError(t, f.Close())
+		return path
+	}
+	one, two, three := wide(1), wide(2), wide(3)
+	shader := func(name string, images map[string]any) map[string]any {
+		return map[string]any{"shader": name, "images": images}
+	}
+	tests := []struct {
+		name      string
+		workspace map[string]any
+		// wantInputs and wantFocusInputs are the widths of the images of the
+		// shader's inputs, 0 for an input without pixels. wantFocusInputs
+		// is nil without a focus wallpaper.
+		wantInputs      []int
+		wantFocusInputs []int
+		wantErrs        map[string]string
+	}{
+		{
+			name:       "the wallpaper image is imageSrc0",
+			workspace:  map[string]any{"wallpaper_shader": images, "wallpaper_image": one},
+			wantInputs: []int{1, 0, 0},
+		},
+		{
+			name:       "a section of the wallpaper image",
+			workspace:  map[string]any{"wallpaper_shader": images, "wallpaper_image": map[string]any{"path": two, "fit": "cover"}},
+			wantInputs: []int{2, 0, 0},
+		},
+		{
+			name:       "without a wallpaper image, no input has pixels",
+			workspace:  map[string]any{"wallpaper_shader": images, "wallpaper_image_ascii": one},
+			wantInputs: []int{0, 0, 0},
+		},
+		{
+			name: "images set the other inputs",
+			workspace: map[string]any{
+				"wallpaper_shader": shader(images, map[string]any{"imageSrc1": two, "imageSrc2": three}),
+				"wallpaper_image":  one,
+			},
+			wantInputs: []int{1, 2, 3},
+		},
+		{
+			name: "an image replaces the wallpaper image",
+			workspace: map[string]any{
+				"wallpaper_shader": shader(images, map[string]any{"imageSrc0": three}),
+				"wallpaper_image":  one,
+			},
+			wantInputs: []int{3, 0, 0},
+		},
+		{
+			name: "an empty path leaves its input without pixels",
+			workspace: map[string]any{
+				"wallpaper_shader": shader(images, map[string]any{"imageSrc0": ""}),
+				"wallpaper_image":  one,
+			},
+			wantInputs: []int{0, 0, 0},
+		},
+		{
+			name:       "a shader that reads no image gets none",
+			workspace:  map[string]any{"wallpaper_shader": still, "wallpaper_image": one},
+			wantInputs: []int{},
+		},
+		{
+			name: "images that cannot be read leave their inputs without pixels",
+			workspace: map[string]any{
+				"wallpaper_shader": shader(images, map[string]any{
+					"imageSrc0": 42, "imageSrc1": "/nonexistent.png", "imageSrc3": two, "logo": two,
+				}),
+				"wallpaper_image": one,
+			},
+			wantInputs: []int{0, 0, 0},
+			wantErrs: map[string]string{
+				"workspace.wallpaper_shader.images.imageSrc0": "must be the path of an image",
+				"workspace.wallpaper_shader.images.imageSrc1": `open image "/nonexistent.png": ` +
+					"open /nonexistent.png: no such file or directory",
+				"workspace.wallpaper_shader.images.imageSrc3": "wallpaper_images.kage does not read imageSrc3",
+				"workspace.wallpaper_shader.images.logo":      "is not one of imageSrc0 to imageSrc3",
+			},
+		},
+		{
+			name: "images that are not a map",
+			workspace: map[string]any{
+				"wallpaper_shader": map[string]any{"shader": images, "images": two},
+				"wallpaper_image":  one,
+			},
+			wantInputs: []int{1, 0, 0},
+			wantErrs: map[string]string{
+				"workspace.wallpaper_shader.images": "must map imageSrc0 to imageSrc3 to the paths of images",
+			},
+		},
+		{
+			name: "a focus shader reads neither the wallpaper image nor the images",
+			workspace: map[string]any{
+				"wallpaper_shader":       shader(images, map[string]any{"imageSrc1": two}),
+				"wallpaper_image":        one,
+				"focus_wallpaper_shader": images,
+			},
+			wantInputs:      []int{1, 2, 0},
+			wantFocusInputs: []int{0, 0, 0},
+		},
+		{
+			name: "a focus shader reads the focus wallpaper image and its own images",
+			workspace: map[string]any{
+				"wallpaper_shader":       images,
+				"wallpaper_image":        one,
+				"focus_wallpaper_shader": shader(images, map[string]any{"imageSrc2": two}),
+				"focus_wallpaper_image":  three,
+			},
+			wantInputs:      []int{1, 0, 0},
+			wantFocusInputs: []int{3, 0, 2},
+		},
+	}
+	widths := func(t *testing.T, call gshadertest.Call) []int {
+		t.Helper()
+		run, ok := call.Node.(gshader.RunNode)
+		require.True(t, ok, gshadertest.Format(call.Node))
+		got := []int{}
+		for _, in := range run.Inputs {
+			r, ok := in.(gshader.ResourceNode)
+			require.True(t, ok, gshadertest.Format(in))
+			width := 0
+			if r.Src != nil {
+				width = r.Src.Bounds().Dx()
+			}
+			got = append(got, width)
+		}
+		return got
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &ideConfig{cfg: map[string]any{"workspace": tt.workspace}, errors: map[string]error{}}
+			wallpaper := cfg.wallpaper()
+			wantErrs := tt.wantErrs
+			if wantErrs == nil {
+				wantErrs = map[string]string{}
+			}
+			assert.Equal(t, wantErrs, configErrs(cfg.errors))
+			dev := &gshadertest.Device{}
+			call, _, _ := shadedWallpaper(t, wallpaper, dev)
+			assert.Equal(t, tt.wantInputs, widths(t, call))
+			dev.Calls = nil
+			again, _, _ := shadedWallpaper(t, wallpaper, dev)
+			gshadertest.AssertEqual(t, call.Node, again.Node, "windows share the images")
+			if tt.wantFocusInputs == nil {
+				return
+			}
+			require.NotNil(t, wallpaper.Focus)
+			focus, _, _ := shadedWallpaper(t, *wallpaper.Focus, &gshadertest.Device{})
+			assert.Equal(t, tt.wantFocusInputs, widths(t, focus))
+		})
+	}
+}
+
+func TestConfigWallpaperShaderSharesItsRenderingAcrossWindows(t *testing.T) {
+	still, err := filepath.Abs("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	cfg := &ideConfig{
+		cfg:    map[string]any{"workspace": map[string]any{"wallpaper_shader": still}},
+		errors: map[string]error{},
+	}
+	wallpaper := cfg.wallpaper()
+	dev := &gshadertest.Device{}
+	a, _, _ := shadedWallpaper(t, wallpaper, dev)
+	dev.Calls = nil
+	b, _, _ := shadedWallpaper(t, wallpaper, dev)
+	assert.Equal(t, a.Key, b.Key, "windows of one wallpaper share a key")
+	other, _, _ := shadedWallpaper(t, cfg.wallpaper(), &gshadertest.Device{})
+	assert.NotEqual(t, a.Key, other.Key, "another load has its own")
+}
+
+func TestConfigWallpaperShaderReportsRuntimeErrorsOnce(t *testing.T) {
+	still, err := filepath.Abs("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	var notified []string
+	cfg := &ideConfig{
+		cfg:         map[string]any{"workspace": map[string]any{"wallpaper_shader": still}},
+		errors:      map[string]error{},
+		notifyError: func(err error) { notified = append(notified, err.Error()) },
+	}
+	wallpaper := cfg.wallpaper()
+	dev := &gshadertest.Device{Err: fmt.Errorf("compile: boom")}
+	for range 2 {
+		comp := wallpaper.NewComponent()
+		comp.Resize(4, 4)
+		for range 2 {
+			comp.Draw(&gshadertest.Writer{Ctx: dev.Context(context.Background())})
+		}
+	}
+	assert.Equal(t, []string{"workspace.wallpaper_shader: compile: boom"}, notified,
+		"once, however many windows show it")
+}
+
+func TestConfigWallpaperShaderUnderFrame(t *testing.T) {
+	still, err := filepath.Abs("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	tests := []struct {
+		name    string
+		section map[string]any
+		// wantSize is the picture the shader renders in a framed tile of
+		// 8x5 cells.
+		wantSize image.Point
+		wantErrs map[string]string
+	}{
+		{name: "covers the frame by default", section: map[string]any{}, wantSize: image.Pt(8, 5)},
+		{name: "stops inside the frame when turned off", section: map[string]any{"under_frame": false}, wantSize: image.Pt(6, 3)},
+		{
+			name:     "an invalid value keeps the default",
+			section:  map[string]any{"under_frame": "no"},
+			wantSize: image.Pt(8, 5),
+			wantErrs: map[string]string{"workspace.wallpaper_shader.under_frame": "type is invalid"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.section["shader"] = still
+			cfg := &ideConfig{
+				cfg:    map[string]any{"workspace": map[string]any{"wallpaper_shader": tt.section}},
+				errors: map[string]error{},
+			}
+			comp := cfg.wallpaper().NewComponent()
+			t.Cleanup(func() { _ = comp.Close() })
+			wantErrs := tt.wantErrs
+			if wantErrs == nil {
+				wantErrs = map[string]string{}
+			}
+			assert.Equal(t, wantErrs, configErrs(cfg.errors))
+
+			wm, _ := tcomponent.NewWindowManager(comp, tcomponent.WindowManagerConfig{
+				Frame:                true,
+				FrameGraphicsStorage: storagestub.NewInMemoryService(),
+				Interrupter:          term.NopInterrupter(),
+			})
+			t.Cleanup(func() { _ = wm.Close() })
+			wm.Resize(8, 5)
+			dev := &gshadertest.Device{}
+			wm.Draw(&gshadertest.Writer{Ctx: dev.Context(context.Background())})
+			require.Len(t, dev.Calls, 1)
+			assert.Equal(t, tt.wantSize, dev.Calls[0].Size)
+		})
+	}
+}
+
+func TestConfigFocusWallpaperShader(t *testing.T) {
+	still, err := filepath.Abs("testdata/wallpaper_still.kage")
+	require.NoError(t, err)
+	animation, err := filepath.Abs("testdata/wallpaper_animation.kage")
+	require.NoError(t, err)
+	tests := []struct {
+		name      string
+		workspace map[string]any
+		// wantFocus is the shader the focus wallpaper runs, empty for
+		// none, and "-" for no focus wallpaper.
+		wantFocus string
+	}{
+		{name: "no focus keys", workspace: map[string]any{"wallpaper_shader": still}, wantFocus: "-"},
+		{
+			name:      "a focus shader",
+			workspace: map[string]any{"wallpaper_shader": still, "focus_wallpaper_shader": animation},
+			wantFocus: "wallpaper_animation.kage",
+		},
+		{
+			name:      "a focus section",
+			workspace: map[string]any{"wallpaper_shader": still, "focus_wallpaper_shader": map[string]any{"shader": animation}},
+			wantFocus: "wallpaper_animation.kage",
+		},
+		{
+			name:      "a focus text replaces the shader",
+			workspace: map[string]any{"wallpaper_shader": still, "focus_wallpaper_ascii": "F"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &ideConfig{cfg: map[string]any{"workspace": tc.workspace}, errors: map[string]error{}}
+			wallpaper := cfg.wallpaper()
+			require.Empty(t, cfg.errors)
+			call, _, _ := shadedWallpaper(t, wallpaper, &gshadertest.Device{})
+			assert.Equal(t, "wallpaper_still.kage", call.Node.(gshader.RunNode).Program.Name())
+			switch tc.wantFocus {
+			case "-":
+				assert.Nil(t, wallpaper.Focus)
+			case "":
+				require.NotNil(t, wallpaper.Focus)
+				_, ok := wallpaper.Focus.NewComponent().(*gshader.Component)
+				assert.False(t, ok)
+			default:
+				require.NotNil(t, wallpaper.Focus)
+				focus, _, _ := shadedWallpaper(t, *wallpaper.Focus, &gshadertest.Device{})
+				assert.Equal(t, tc.wantFocus, focus.Node.(gshader.RunNode).Program.Name())
+				assert.NotEqual(t, call.Key, focus.Key)
+			}
+		})
+	}
+}
+
+func TestConfigShaderFiles(t *testing.T) {
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	shader := func(key, path string) shaderFile {
+		return shaderFile{key: []string{"workspace", key}, path: path}
+	}
+	tests := []struct {
+		name      string
+		workspace map[string]any
+		want      []shaderFile
+	}{
+		{name: "no shader", workspace: map[string]any{}},
+		{name: "a built-in", workspace: map[string]any{"wallpaper_shader": "gradient"}},
+		{name: "turned off", workspace: map[string]any{"wallpaper_shader": ""}},
+		{
+			name:      "a path",
+			workspace: map[string]any{"wallpaper_shader": "/etc/wall.kage"},
+			want:      []shaderFile{shader("wallpaper_shader", "/etc/wall.kage")},
+		},
+		{
+			name: "a section and a focus shader",
+			workspace: map[string]any{
+				"wallpaper_shader":       map[string]any{"shader": "~/wall.kage", "fps": 12},
+				"focus_wallpaper_shader": "/etc/focus.kage",
+			},
+			want: []shaderFile{
+				shader("wallpaper_shader", filepath.Join(home, "wall.kage")),
+				shader("focus_wallpaper_shader", "/etc/focus.kage"),
+			},
+		},
+		{
+			name:      "a section without a shader",
+			workspace: map[string]any{"wallpaper_shader": map[string]any{"fps": 12}},
+		},
+		{name: "not a shader", workspace: map[string]any{"wallpaper_shader": 42}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := ideConfig{cfg: map[string]any{"workspace": tt.workspace}, errors: map[string]error{}}
+			assert.Equal(t, tt.want, cfg.shaderFiles())
+			assert.Empty(t, cfg.errors, "the HUD reports them")
+		})
+	}
+}
+
+func TestConfigWatchedFiles(t *testing.T) {
+	included := []string{"/etc/rune.yaml", "/etc/hud.yaml"}
+	cfg := ideConfig{
+		cfg: map[string]any{"workspace": map[string]any{
+			"wallpaper_shader": "/etc/wall.kage", "focus_wallpaper_shader": "gradient",
+		}},
+		errors:        map[string]error{},
+		includedFiles: slices.Clip(included),
+	}
+	assert.Equal(t, []string{"/etc/rune.yaml", "/etc/hud.yaml", "/etc/wall.kage"}, cfg.watchedFiles())
+	assert.Equal(t, []string{"/etc/rune.yaml", "/etc/hud.yaml"}, cfg.includedFiles)
+}
+
+func TestTickInterrupter(t *testing.T) {
+	var scheduled int
+	i := tickInterrupter(func(fn func()) bool { scheduled++; fn(); return true })
+	require.NoError(t, i.Interrupt(context.Background()))
+	assert.Equal(t, 1, scheduled)
+	require.Error(t, tickInterrupter(func(func()) bool { return false }).Interrupt(context.Background()))
+	require.Error(t, tickInterrupter(nil).Interrupt(context.Background()))
 }

@@ -8,7 +8,8 @@ Rune shows a wallpaper in every [window](../learn/layout-management.md#windows) 
 has no tab to show. By default it is Rune's built-in logo, which plays an
 intro when Rune starts. You can replace it with ASCII or Unicode text that
 Rune renders directly, or give Rune a PNG image to show as a picture, up to the
-whole window, or to ASCII encode.
+whole window, or to ASCII encode. In the GUI, a shader can also paint the
+whole window on the GPU, as a still or an animation.
 
 Wallpaper settings live under `workspace`, so you can set one globally in
 `~/.rune/config.yaml` or `~/.rune/config.star`. A project can also provide its
@@ -29,16 +30,26 @@ into the workspace:
 
 Rune shows the first of these settings that is not empty:
 
-1. [`wallpaper_image`](#show-an-image): a PNG drawn as a picture.
-2. [`wallpaper_image_ascii`](#encode-an-image-to-ascii): a PNG encoded as
+1. [`wallpaper_shader`](#run-a-shader): a shader drawn on the GPU, in the
+   GUI.
+2. [`wallpaper_image`](#show-an-image): a PNG drawn as a picture.
+3. [`wallpaper_image_ascii`](#encode-an-image-to-ascii): a PNG encoded as
    ASCII art.
-3. [`wallpaper_ascii`](#use-ascii-art-directly): ASCII art drawn as written.
+4. [`wallpaper_ascii`](#use-ascii-art-directly): ASCII art drawn as written.
 
-When all three are empty, which is the default, Rune shows
+When all four are empty, which is the default, Rune shows
 [its built-in logo](#the-built-in-logo). Setting one takes over from those
 below it, so you never need to clear the others. A setting Rune cannot use,
 such as an image it cannot open, is reported as a configuration error and
 skipped in favor of the next one.
+
+Where a shader cannot run, such as with `rune --tui`, Rune shows the next
+wallpaper of the list instead, so you can pair a shader with a wallpaper for
+the terminal.
+
+A shader can also draw the image of `wallpaper_image` itself, and other
+images, to lay them out, recolor them or animate them (see
+[Use images in a shader](#use-images-in-a-shader)).
 
 ## The built-in logo
 
@@ -61,9 +72,9 @@ animations:
 config["animations"]["intro"] = False
 ```
 
-Only the built-in logo has an intro. A wallpaper of your own, ASCII art or
-image, replaces the logo together with its intro, so Rune starts on your
-wallpaper without one.
+Only the built-in logo has an intro. A wallpaper of your own, shader, ASCII
+art or image, replaces the logo together with its intro, so Rune starts on
+your wallpaper without one.
 
 The intro plays once, at startup, so it belongs to the wallpaper that your
 config file in `~/.rune` sets. A project's `.rune/config.yaml` can change the
@@ -278,10 +289,267 @@ bright as white as a solid `▓` in that pixel's color, and drops everything
 darker, black outlines included. Rune also uses it in place of an empty ramp,
 which it reports as a configuration error.
 
+## Run a shader
+
+Choose `workspace.wallpaper_shader` to have the GUI paint every empty window
+with a fragment shader written in [Kage](https://ebitengine.org/en/documents/shader.html),
+a Go-like shading language that runs on the GPU:
+
+```yaml tab
+workspace:
+  wallpaper_shader: ~/.rune/wallpaper.kage
+```
+
+```python tab
+config["workspace"]["wallpaper_shader"] = "~/.rune/wallpaper.kage"
+```
+
+Or name one of Rune's [built-in shaders](#built-in-shaders):
+
+```yaml tab
+workspace:
+  wallpaper_shader: plasma
+```
+
+```python tab
+config["workspace"]["wallpaper_shader"] = "plasma"
+```
+
+A shader starts with the `//kage:unit pixels` directive and declares
+`Fragment`, which returns the color of each pixel of the window,
+premultiplied by its alpha. `dstPos` is the position of the pixel, from the
+top-left corner of the window. This one fades from the theme's background
+at the top to a color of your choice at the bottom, and sweeps a band of
+light across the window:
+
+```go
+//kage:unit pixels
+
+package main
+
+var Resolution vec2
+var Background vec4
+var Progress float
+var Tint vec4
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	uv := dstPos.xy / Resolution
+	band := smoothstep(0.15, 0, abs(fract(uv.x-Progress+0.5)-0.5))
+	return mix(Background, Tint, uv.y) + vec4(0.1)*band
+}
+```
+
+Rune sets these variables, called uniforms, for every shader that declares
+them:
+
+| Uniform | Type | Value |
+| --- | --- | --- |
+| `Resolution` | `vec2` | The size of the window in pixels, its frame included unless `under_frame` is `false`. |
+| `CellSize` | `vec2` | The size of a cell in pixels. |
+| `Background` | `vec4` | The theme's background color, as the window paints it. |
+| `Foreground` | `vec4` | The theme's foreground color. |
+| `Progress` | `float` | How far the animation is through its loop, from 0 to just under 1. |
+| `Frame` | `float` | The frame of the loop, from 0. |
+| `Total` | `float` | The number of frames in a loop. |
+| `Seed` | `float` | The `seed` setting, for shaders that vary with it. |
+
+A shader that declares `Progress` or `Frame` is animated: it loops over
+`duration`, so make it end where it starts to loop seamlessly. Any other
+shader is a still, which costs nothing once drawn. Rune only animates the
+windows on screen.
+
+### Built-in shaders
+
+Set `wallpaper_shader` to one of these names to run a shader that comes
+with Rune, and tune it through its uniforms:
+
+| Name | What it draws | Uniforms and their defaults |
+| --- | --- | --- |
+| `gradient` | A still gradient. | `From` and `To`, the colors at either end (`"default"`, the background, and `"blue"`); `Angle`, the direction in degrees clockwise from left to right (`90`, top to bottom). |
+| `noise` | Clouds that change over the loop. | `From` and `To`, the colors of the lowest and highest clouds (`"default"` and `"blue"`); `Scale`, how many clouds span the height (`3`); `Speed`, how many times they change over a loop (`2`). Each `seed` draws different clouds. |
+| `plasma` | Waves of color. | `Scale`, how many waves span the height (`4`); `Speed`, how many times they turn over a loop (`1`); `Hue`, a turn of the colors from 0 to 1 (`0`); `Strength`, how far they stand out from the background, from 0 to 1 (`0.3`). |
+| `blaze` | A swaying fire. | `Speed`, how many times the flames change over a loop (`3`); `Hue`, a turn of the colors from 0 to 1, where 0 burns red (`0`); `SwapRedBlue`, `1` to swap red and blue (`0`); `Strength` (`0.5`). Each `seed` burns differently. |
+| `inferno` | A fire. | The uniforms of `blaze`, with a `Speed` of `4`. |
+
+`Speed` counts whole changes, so every built-in ends its loop where it
+started.
+
+```yaml tab
+workspace:
+  wallpaper_shader:
+    shader: blaze
+    seed: random
+    uniforms:
+      Hue: 0.6
+      Strength: 0.3
+```
+
+```python tab
+config["workspace"]["wallpaper_shader"] = {
+    "shader": "blaze",
+    "seed": "random",
+    "uniforms": {"Hue": 0.6, "Strength": 0.3},
+}
+```
+
+### Settings
+
+To set how it runs, or the values of the shader's own uniforms, set
+`wallpaper_shader` to a section:
+
+| Property | What it does |
+| --- | --- |
+| `shader` | The name of a built-in shader, or the path to a `.kage` file. `""` turns the shader off. |
+| `fps` | Frames per second of an animation, from 1 to 120. Defaults to `30`. |
+| `duration` | How long one loop of an animation lasts, such as `"10s"`. Defaults to `"10s"`. |
+| `animate` | `false` shows the first frame of an animated shader as a still. Defaults to `true`. |
+| `seed` | The `Seed` uniform: a whole number, or `"random"` for a new one each time Rune loads your configuration. |
+| `under_frame` | Whether the shader also runs under the frame of a tiled window, up to its line, so it fills the window to the edge. Defaults to `true`, as the default frame draws its lines along the outer edge of its cells. Set it to `false` with a `frame_charset` whose lines run through the middle of the cell, such as `│` and `─`, where the shader would show past the line; it then stops inside the frame. Frame images show the shader inside their lines only either way. |
+| `uniforms` | Values for the uniforms the shader declares: a number for a `float` or an `int`, a list of numbers for a vector, a matrix or an array, and a color, such as `"blue"` or `"#D34728"`, for a `vec4`. Colors follow the theme. |
+| `images` | The images the shader reads, by input: `imageSrc1`, `imageSrc2` and `imageSrc3` to the path of a PNG, and `imageSrc0` to replace the image of `wallpaper_image`, or `""` for no image (see [Use images in a shader](#use-images-in-a-shader)). |
+
+```yaml tab
+workspace:
+  wallpaper_shader:
+    shader: ~/.rune/wallpaper.kage
+    duration: 20s
+    uniforms:
+      Tint: "#D34728"
+  wallpaper_image_ascii: ~/Pictures/my-logo.png
+```
+
+```python tab
+config["workspace"]["wallpaper_shader"] = {
+    "shader": "~/.rune/wallpaper.kage",
+    "duration": "20s",
+    "uniforms": {"Tint": "#D34728"},
+}
+config["workspace"]["wallpaper_image_ascii"] = "~/Pictures/my-logo.png"
+```
+
+The path follows the same rules as
+[`wallpaper_image_ascii`](#encode-an-image-to-ascii), and Rune reads the file
+when it loads your configuration: run `workspacereload` after editing it. A
+file Rune cannot read, or that is not a shader, and a name that is not a
+built-in are reported as configuration errors, as are settings it cannot
+use. Errors that only show when the GPU compiles the shader are reported
+once in a notification, and the window shows the next wallpaper meanwhile.
+
+The shader's alpha composites over the window's background, so on a
+[translucent window](./themes.md) a transparent shader lets the desktop show
+through.
+
+### Use images in a shader
+
+A shader can draw images itself, to lay them out, recolor them or animate
+them. It reads up to four, `imageSrc0` to `imageSrc3`:
+
+- `imageSrc0` is the image of [`wallpaper_image`](#show-an-image), so the
+  picture Rune shows without a shader is the one the shader draws.
+- `images` sets the others, and can replace `imageSrc0`, by mapping each to
+  the path of a PNG.
+
+```yaml tab
+workspace:
+  wallpaper_image: ~/Pictures/logo.png
+  wallpaper_shader:
+    shader: ~/.rune/wallpaper.kage
+    images:
+      imageSrc1: ~/Pictures/paper.png
+```
+
+```python tab
+config["workspace"]["wallpaper_image"] = "~/Pictures/logo.png"
+config["workspace"]["wallpaper_shader"] = {
+    "shader": "~/.rune/wallpaper.kage",
+    "images": {"imageSrc1": "~/Pictures/paper.png"},
+}
+```
+
+Rune hands each image to the shader as it is, at its own size, and the shader
+decides where it shows, how large, and whether it shows at all:
+
+- `imageSrc0Size()`, `imageSrc1Size()` and so on return the size of an image
+  in pixels.
+- `imageSrc0At(p)` returns the color of the image at `p`, a position in the
+  image's own pixels from its top-left corner, premultiplied by its alpha. It
+  is transparent outside the image. Map `dstPos` to `p` to place the image.
+- An input without an image, because `wallpaper_image` is not set or an
+  `images` entry is `""`, is a single transparent pixel.
+
+The `width`, `height` and `fit` of `wallpaper_image` do not apply to the
+shader: they lay out the picture where the shader cannot run.
+
+This shader draws the image centered in the middle half of the window, over
+the background, and sweeps a band of light across it:
+
+```go
+//kage:unit pixels
+
+package main
+
+var Resolution vec2
+var Background vec4
+var Progress float
+var Scale float
+var Shine vec4
+
+// at returns the color of the image at p, blending the four nearest
+// pixels: imageSrc0At reads the nearest one alone.
+func at(p vec2) vec4 {
+	p -= 0.5
+	f := fract(p)
+	p = floor(p) + 0.5
+	top := mix(imageSrc0At(p), imageSrc0At(p+vec2(1, 0)), f.x)
+	bottom := mix(imageSrc0At(p+vec2(0, 1)), imageSrc0At(p+vec2(1, 1)), f.x)
+	return mix(top, bottom, f.y)
+}
+
+func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
+	size := imageSrc0Size()
+	scale := min(Resolution.x*Scale/size.x, Resolution.y*Scale/size.y)
+	logo := at((dstPos.xy-Resolution/2)/scale + size/2)
+	band := 1 - smoothstep(0, 0.1, abs(dstPos.x/Resolution.x-(Progress*1.4-0.2)))
+	logo = mix(logo, Shine*logo.a, band)
+	return logo + Background*(1-logo.a)
+}
+```
+
+```yaml tab
+workspace:
+  wallpaper_image: ~/Pictures/logo.png
+  wallpaper_shader:
+    shader: ~/.rune/wallpaper.kage
+    duration: 20s
+    uniforms: {Scale: 0.5, Shine: "white"}
+```
+
+```python tab
+config["workspace"]["wallpaper_image"] = "~/Pictures/logo.png"
+config["workspace"]["wallpaper_shader"] = {
+    "shader": "~/.rune/wallpaper.kage",
+    "duration": "20s",
+    "uniforms": {"Scale": 0.5, "Shine": "white"},
+}
+```
+
+An image the shader scales shows its pixels unless the shader blends
+neighboring pixels, as `at` does. Shrinking an image to less than half its
+size still flickers once it moves, so make images close to the size they show
+at, counting the pixels of a high-density display. To tile a texture, read it
+at `mod(dstPos.xy, imageSrc1Size())`.
+
+Rune reads the images when it loads your configuration, as it does
+`wallpaper_image`, and reports as configuration errors an image it cannot
+read, an input other than `imageSrc0` to `imageSrc3`, and an image the shader
+does not read. `focus_wallpaper_shader` reads `focus_wallpaper_image` and its
+own `images`, and takes neither from `wallpaper_shader`.
+
 ## Available settings
 
 | Setting | What it does |
 | --- | --- |
+| `workspace.wallpaper_shader` | A [built-in shader](#built-in-shaders), or the path to a Kage shader, that the GUI draws over every empty window, or a section with its `shader`, `fps`, `duration`, `animate`, `seed`, `under_frame`, `uniforms` and `images` (see [Run a shader](#run-a-shader)). The terminal UI shows the next wallpaper instead. Defaults to a section whose `shader` is `""`, no shader. |
 | `workspace.wallpaper_image` | Path to a PNG that Rune shows as a picture, or a section with its `path`, `width`, `height` and `fit` (see [Show an image](#show-an-image)). Defaults to a section whose `path` is `""`, no picture. |
 | `workspace.wallpaper_image_ascii` | Path to a PNG that Rune encodes as colored ASCII art. Relative paths start from the directory Rune was started in. Defaults to `""`, no image. |
 | `workspace.wallpaper_ascii` | ASCII art drawn as written and centered as a block. Defaults to `""`, no art. |
@@ -290,8 +558,9 @@ which it reports as a configuration error.
 | `workspace.wallpaper_background_attr` | Background and flags of the window behind any wallpaper, including the built-in logo. Once set, its `bg` also replaces the `bg` of `wallpaper_attr`. |
 | `animations.intro` | Plays the intro of the built-in logo when Rune starts. Defaults to `true`. |
 
-Rune shows the first of `wallpaper_image`, `wallpaper_image_ascii` and
-`wallpaper_ascii` that is not empty, else its built-in logo (see
+Rune shows the first of `wallpaper_shader`, `wallpaper_image`,
+`wallpaper_image_ascii` and `wallpaper_ascii` that is not empty, else its
+built-in logo (see
 [Which wallpaper Rune shows](#which-wallpaper-rune-shows)). If Rune cannot open
 or decode an image, it reports a configuration error and moves on to the next
 wallpaper. A `width`, `height` or `fit` of `wallpaper_image` that Rune cannot
@@ -310,6 +579,9 @@ window in a split layout can show one independently.
 The art of `wallpaper_ascii` is centered and drawn without conversion. The
 picture of `wallpaper_image` is laid out on whole cells, for the size of the
 GUI's font, so it is redrawn to fit when the window or the font size changes.
+The shader of `wallpaper_shader` is rendered on the GPU at the window's size in
+pixels, once for all the windows of the same size, and drawn as a picture
+over the window.
 For the PNG of `wallpaper_image_ascii`, Rune:
 
 1. resizes the image, preserving its proportions, to fit the central 60% of

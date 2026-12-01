@@ -336,6 +336,37 @@ func TestWindowDraw(t *testing.T) {
 	}
 }
 
+func TestComponentSetFocusStyle(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Dim = false
+	cfg.Frame = true
+	cfg.FrameUnion = true
+	normal := term.Attributes{Fg: term.ColorBlue}
+	focus := term.Attributes{Fg: term.ColorYellow}
+	cfg.FrameAttr, cfg.FocusFrameAttr = normal, focus
+	b := NewComponent(cfg)
+	b.Split(browserapi.OrientationRight, b.Focus(), newTestHandler())
+	const width, height = 20, 8
+	b.Resize(width, height)
+	corner := func() term.Color {
+		t.Helper()
+		w := term.NewStringWriter(width, height)
+		b.Draw(w)
+		require.NoError(t, w.Flush())
+		pos := b.union.MainPosition()
+		if b.focusWindow.Position().X != 0 {
+			pos.X += b.union.MainWidth() - 1
+		}
+		return w.Cells()[pos.Y*width+pos.X].Fg
+	}
+	require.Equal(t, focus.Fg, corner(), "the focus window's union corner")
+
+	assert.True(t, b.SetFocusStyle(false))
+	assert.Equal(t, normal.Fg, corner(), "the corner without the focus style")
+	assert.False(t, b.SetFocusStyle(true))
+	assert.Equal(t, focus.Fg, corner())
+}
+
 func TestWindowFocusTabIconCueFollowsFocus(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Frame = false
@@ -652,10 +683,10 @@ func TestComponentTabGraphics(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.TabBarOffset = 13
 	cfg.TabBarHeight = 2
-	cfg.TabImages = PromptImages{
+	cfg.TabImages = TabImages{PromptImages: PromptImages{
 		Idle:     PromptButtonImage{Left: idle, Middle: idle, Right: idle},
 		Selected: PromptButtonImage{Left: focus, Middle: focus, Right: focus},
-	}
+	}}
 	cfg.FocusTabHighlightGraphics = tcomponent.LineGraphics{Middle: highlight}
 	cfg.WindowManagerConfig.FrameGraphicsStorage = storagestub.NewInMemoryService()
 	loaded := make(loadInterrupter, 8)
@@ -693,10 +724,10 @@ func TestComponentTabGraphics(t *testing.T) {
 			FocusTabAttr:          red,
 			NonFocusTabAttr:       red,
 			FocusTabHighlightChar: '=',
-			Images: PromptImages{
+			Images: TabImages{PromptImages: PromptImages{
 				Idle:     PromptButtonImage{Left: highlight, Middle: highlight, Right: highlight},
 				Selected: PromptButtonImage{Left: idle, Middle: idle, Right: idle},
-			},
+			}},
 		},
 	})
 	assert.Equal(t, ""+
@@ -705,6 +736,93 @@ func TestComponentTabGraphics(t *testing.T) {
 	name := w.Cells()[width+15]
 	require.Equal(t, 'O', name.Ch)
 	assert.Equal(t, term.ColorRed, name.Fg, "the labels take the new colors")
+}
+
+func TestComponentFocusWindowTabImages(t *testing.T) {
+	const width, height = 40, 6
+	dir := t.TempDir()
+	uri := func(name string, y uint8) string {
+		img := image.NewGray(image.Rect(0, 0, 1, 1))
+		img.SetGray(0, 0, color.Gray{Y: y})
+		var b bytes.Buffer
+		require.NoError(t, png.Encode(&b, img))
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, b.Bytes(), 0o600))
+		return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+	}
+	button := func(uri string) PromptButtonImage {
+		return PromptButtonImage{Left: uri, Middle: uri, Right: uri}
+	}
+	idle, focus, window := uri("idle.png", 128), uri("focus.png", 255), uri("window.png", 40)
+
+	tests := []struct {
+		name        string
+		focusWindow bool
+		// focusTwo moves the focus to the window showing TWO.
+		focusTwo bool
+		want     string
+	}{
+		{
+			name: "the tab of the focus window", focusWindow: true,
+			want: "1_ONE  2@TWO  3aTHREE",
+		},
+		{
+			name: "the images follow the focus window", focusWindow: true, focusTwo: true,
+			want: "1@ONE  2_TWO  3aTHREE",
+		},
+		{
+			name: "without focus window images it is drawn as any shown tab",
+			want: "1@ONE  2@TWO  3aTHREE",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.TabBarOffset = 1
+			cfg.TabBarHeight = 2
+			cfg.TabImages = TabImages{PromptImages: PromptImages{
+				Idle:     button(idle),
+				Selected: button(focus),
+			}}
+			loads := 2
+			if tt.focusWindow {
+				cfg.TabImages.FocusWindow = button(window)
+				loads++
+			}
+			cfg.WindowManagerConfig.FrameGraphicsStorage = storagestub.NewInMemoryService()
+			loaded := make(loadInterrupter, 8)
+			cfg.Interrupter = loaded
+			b := NewComponent(cfg)
+			defer func() { assert.NoError(t, b.Close()) }()
+			tab := func(path string, icon rune, name string) *Tab {
+				u, err := workspaceapi.ParseURI("file:///" + path)
+				require.NoError(t, err)
+				return b.NewTab(u, icon, name, newTestHandler(), nil)
+			}
+			winOne := b.Focus()
+			require.NoError(t, winOne.SetContent(tab("one", '1', "ONE")))
+			winTwo, ok := b.Split(browserapi.OrientationRight, winOne, tab("two", '2', "TWO"))
+			require.True(t, ok)
+			tab("three", '3', "THREE")
+			if tt.focusTwo {
+				b.SetFocus(winTwo)
+			} else {
+				b.SetFocus(winOne)
+			}
+			b.Resize(width, height)
+
+			w := asciiart.NewStringWriter(width, height, asciiart.DefaultConfig())
+			labels := func() string {
+				require.NoError(t, w.Clear(term.Attributes{}))
+				b.Draw(w)
+				require.NoError(t, w.Flush())
+				return strings.TrimSpace(strings.Split(w.String(), "\n")[1])
+			}
+			_ = labels()
+			loaded.wait(t, loads)
+			assert.Equal(t, tt.want, labels())
+		})
+	}
 }
 
 // loadInterrupter is a term.Interrupter that queues every interrupt,
@@ -1244,37 +1362,6 @@ func TestComponentRestoreTileLayoutFreesDisplayedTabs(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, tab, focused,
 		"clicking the freed tab must load it into the focused window")
-}
-
-// stitchingFloating records the frames it is asked to join its rules to.
-type stitchingFloating struct {
-	Floating
-	sizes [][2]int
-	bars  []bool
-}
-
-func (s *stitchingFloating) StitchFrame(
-	_ term.Writer, _ *component.Frame, _ *tcomponent.FrameGraphics, width, height int, bar bool,
-) {
-	s.sizes = append(s.sizes, [2]int{width, height})
-	s.bars = append(s.bars, bar)
-}
-
-func TestComponentFloatingStitchesFrame(t *testing.T) {
-	for _, noBar := range []bool{true, false} {
-		t.Run(fmt.Sprintf("no window bar %v", noBar), func(t *testing.T) {
-			cfg := DefaultConfig()
-			cfg.Frame = true
-			cfg.WindowBar = true
-			b := NewComponent(cfg)
-			b.Resize(40, 12)
-			s := &stitchingFloating{Floating: StaticFloating(newTestHandler(), 6, 3)}
-			b.Floating(s, browserapi.FloatingConfig{NoWindowBar: noBar})
-			b.Draw(term.NewStringWriter(40, 12))
-			assert.Equal(t, [][2]int{{8, 5}}, s.sizes, "the frame around the content")
-			assert.Equal(t, []bool{!noBar}, s.bars)
-		})
-	}
 }
 
 func TestWindowClosedOnClose(t *testing.T) {
@@ -4005,7 +4092,7 @@ func TestComponentWallpaperOnABackgroundKeepsItsPictures(t *testing.T) {
 	art := &pictureWallpaper{pic: image.NewRGBA(image.Rect(0, 0, 2, 2)), id: term.NewImageID()}
 	cfg := DefaultConfig()
 	cfg.Wallpaper = Wallpaper{
-		NewComponent:   func() tui.Component { return art },
+		NewComponent:   func() ComponentCloser { return NopCloser(art) },
 		BackgroundAttr: background,
 	}
 	b := NewComponent(cfg)
@@ -4039,6 +4126,129 @@ func TestComponentWallpaperOnABackgroundKeepsItsPictures(t *testing.T) {
 	assert.Equal(t, background.Bg, united.Bg, "the wallpaper is united on the background")
 	assert.Equal(t, background.Bg, cells[mark.Y][mark.X+2].Bg,
 		"the background fills what the wallpaper does not draw")
+}
+
+func TestComponentFocusWallpaper(t *testing.T) {
+	text := func(s string) Wallpaper {
+		return Wallpaper{NewComponent: func() ComponentCloser {
+			return NopCloser(component.NewStringWithConfig(s, component.StringConfig{
+				Alignment: component.AlignmentCentered,
+			}))
+		}}
+	}
+	cfg := DefaultConfig()
+	cfg.Wallpaper = text("N")
+	focus := text("F")
+	focus.BackgroundAttr = term.Attributes{Bg: term.ColorNavy}
+	cfg.Wallpaper.Focus = &focus
+	b := NewComponent(cfg)
+	b.Resize(20, 8)
+	// halves returns the wallpaper letters drawn in the left and right
+	// halves of b.
+	halves := func() (left, right string) {
+		t.Helper()
+		w := term.NewStringWriter(20, 8)
+		b.Draw(w)
+		require.NoError(t, w.Flush())
+		for i, c := range w.Cells() {
+			if c.Ch != 'N' && c.Ch != 'F' {
+				continue
+			}
+			if i%20 < 10 {
+				left += string(c.Ch)
+			} else {
+				right += string(c.Ch)
+			}
+		}
+		return left, right
+	}
+	left, right := halves()
+	assert.Equal(t, "N", left+right, "a single window shows the normal wallpaper")
+
+	leftWin := b.Focus()
+	_, ok := b.Split(browserapi.OrientationRight, leftWin, nil)
+	require.True(t, ok)
+	left, right = halves()
+	assert.Equal(t, []string{"N", "F"}, []string{left, right},
+		"the focused window shows the focus wallpaper")
+
+	b.SetFocus(leftWin)
+	left, right = halves()
+	assert.Equal(t, []string{"F", "N"}, []string{left, right})
+
+	b.Restyle(Style{WindowManager: cfg.WindowManagerConfig, Wallpaper: text("N")})
+	left, right = halves()
+	assert.Equal(t, []string{"N", "N"}, []string{left, right},
+		"without a focus wallpaper both show the normal one")
+}
+
+func TestWallpaperDimensions(t *testing.T) {
+	str := func(s string) ComponentCloser { return NopCloser(component.NewString(s)) }
+	tests := []struct {
+		name            string
+		normal, focused ComponentCloser
+		width, height   int
+	}{
+		{name: "keeps its size without floating components", normal: NopCloser(component.Nop()), width: 30, height: 9},
+		{name: "asks for the size of its component", normal: str("abc"), width: 3, height: 9},
+		{name: "asks for the size of the larger component", normal: str("a"), focused: str("abc"), width: 3, height: 9},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := &wallpaper{normal: tt.normal, focused: tt.focused}
+			w.Resize(30, 9)
+			width, height := w.Dimensions()
+			assert.Equal(t, []int{tt.width, tt.height}, []int{width, height})
+		})
+	}
+}
+
+// closingWallpaper is a wallpaper component that counts its Closes.
+type closingWallpaper struct {
+	component.String
+	closes *int
+}
+
+func (c closingWallpaper) Close() error { *c.closes++; return nil }
+
+func TestWallpaperClose(t *testing.T) {
+	var closes int
+	closing := func() ComponentCloser {
+		return closingWallpaper{String: component.NewString("w"), closes: &closes}
+	}
+	onNavy := Wallpaper{NewComponent: closing, BackgroundAttr: term.Attributes{Bg: term.ColorNavy}}
+	tests := []struct {
+		name            string
+		normal, focused ComponentCloser
+		want            int
+	}{
+		{name: "closes both components", normal: closing(), focused: closing(), want: 2},
+		{name: "closes its component without a focus one", normal: closing(), want: 1},
+		{name: "closes a component on a background", normal: newWallpaperComponent(onNavy), want: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			closes = 0
+			w := &wallpaper{normal: tt.normal, focused: tt.focused}
+			require.NoError(t, w.Close())
+			assert.Equal(t, tt.want, closes)
+		})
+	}
+}
+
+func TestComponentClosesReplacedWallpapers(t *testing.T) {
+	var closes int
+	cfg := DefaultConfig()
+	cfg.Wallpaper = Wallpaper{
+		NewComponent: func() ComponentCloser {
+			return closingWallpaper{String: component.NewString("w"), closes: &closes}
+		},
+		BackgroundAttr: term.Attributes{Bg: term.ColorNavy},
+	}
+	b := NewComponent(cfg)
+	b.Resize(20, 8)
+	b.Restyle(Style{WindowManager: cfg.WindowManagerConfig, Wallpaper: cfg.Wallpaper})
+	assert.Equal(t, 1, closes, "restyling replaces the wallpaper and closes the old one")
 }
 
 // newPointerLess returns a less over more lines than any test size, some

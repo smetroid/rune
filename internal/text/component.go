@@ -25,9 +25,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -93,6 +95,9 @@ type Component struct {
 	fileRegistry    FileCommandRegistry
 	pending         PendingTabs
 	streamingLoads  sync.WaitGroup
+	// loading counts the files openFileTabStreaming opened whose tab does
+	// not show their editor yet, nor was removed after a failed load.
+	loading atomic.Int32
 }
 
 // NewComponent allocates storage for a new Component and initializes it.
@@ -630,6 +635,13 @@ func (c *Component) WaitStreamingLoads() {
 	c.streamingLoads.Wait()
 }
 
+// Loading reports whether a file opened with OpenFileTab is still loading:
+// its tab shows a placeholder until the editor replaces it, on the event
+// loop, or the failed open removes the tab.
+func (c *Component) Loading() bool {
+	return c.loading.Load() > 0
+}
+
 func (c *Component) openFileTabStreaming(
 	file, recoveryFilename workspaceapi.URI, readOnly, forceRecover bool,
 ) (browserapi.Handler, error) {
@@ -651,6 +663,7 @@ func (c *Component) openFileTabStreaming(
 	recovering := recoveryFilename != (workspaceapi.URI{})
 	loading := make(chan struct{})
 	c.streamingLoads.Add(2)
+	c.loading.Add(1)
 	go debug.CapturePanicReport(func() {
 		defer c.streamingLoads.Done()
 		c.animateTabLoading(file, loading)
@@ -668,6 +681,7 @@ func (c *Component) openFileTabStreaming(
 		}
 
 		scheduled := c.config.ScheduleNextTick(func() {
+			defer c.loading.Add(-1)
 			if loadErr != nil {
 				c.releaseLoader(file, l)
 			}
@@ -688,8 +702,11 @@ func (c *Component) openFileTabStreaming(
 				streamingTab, sh, def, file, readOnly, recovering,
 				realHandler, efc, openErr)
 		})
-		if !scheduled && parsed != nil {
-			_ = parsed.Close()
+		if !scheduled {
+			c.loading.Add(-1)
+			if parsed != nil {
+				_ = parsed.Close()
+			}
 		}
 	})
 
@@ -1121,6 +1138,20 @@ func (c *Component) CommandAliases() map[string]CommandAlias {
 }
 
 func wordAtCursor(view cell.View, pos term.Coordinates) string {
+	return tokenAtCursor(view, pos, isWordRune)
+}
+
+// PathAtCursor returns the path-like token under pos in view, the way
+// vim's gf reads a file name: word runes plus the punctuation paths
+// carry (see isPathRune). Runes that only act as prose punctuation
+// where a path cannot end are trimmed off the tail.
+func PathAtCursor(view cell.View, pos term.Coordinates) string {
+	return strings.TrimRight(tokenAtCursor(view, pos, isPathRune), ":.,")
+}
+
+func tokenAtCursor(
+	view cell.View, pos term.Coordinates, include func(rune) bool,
+) string {
 	if view == nil {
 		return ""
 	}
@@ -1132,15 +1163,15 @@ func wordAtCursor(view cell.View, pos term.Coordinates) string {
 	if pos.X < 0 || pos.X >= len(row) {
 		return ""
 	}
-	if !isWordRune(row[pos.X].Ch) {
+	if !include(row[pos.X].Ch) {
 		return ""
 	}
 	start := pos.X
-	for start > 0 && isWordRune(row[start-1].Ch) {
+	for start > 0 && include(row[start-1].Ch) {
 		start--
 	}
 	end := pos.X
-	for end < len(row) && isWordRune(row[end].Ch) {
+	for end < len(row) && include(row[end].Ch) {
 		end++
 	}
 	var b strings.Builder
@@ -1153,6 +1184,23 @@ func wordAtCursor(view cell.View, pos term.Coordinates) string {
 
 func isWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+// isPathRune reports whether r may appear inside a file path, roughly
+// vim's isfname: word runes plus / . - ~ + @ = , : $ — and \ on Windows,
+// where it separates directories rather than escaping. $ keeps a
+// variable such as $RUNE_DATADIR attached to the path it starts.
+func isPathRune(r rune) bool {
+	if isWordRune(r) {
+		return true
+	}
+	switch r {
+	case '/', '.', '-', '~', '+', '@', '=', ',', ':', '$':
+		return true
+	case '\\':
+		return runtime.GOOS == "windows"
+	}
+	return false
 }
 
 // DispatchCommand dispatches a EventTypeCommand with cmd to subscribers
@@ -1550,6 +1598,12 @@ func (c *Component) Commands() (ret []command.Manual) {
 	return ret
 }
 
+// HasCommand reports whether a CommandHandler is installed for name.
+func (c *Component) HasCommand(name string) bool {
+	_, ok := c.cmdSubscribers[name]
+	return ok
+}
+
 // SubscribeCommand installs cm as a command handler of cmd or returns
 // an error if there's already a CommandHandler installed for this cmd.
 func (c *Component) SubscribeCommand(cmd textapi.CommandManual, cm CommandHandler) error {
@@ -1689,6 +1743,12 @@ func (c *Component) SetDim(to bool) bool {
 	return c.comp.SetDim(to)
 }
 
+// SetFocusStyle turns the focus window's focus style on or off, as
+// browser.Component.SetFocusStyle does, and returns whether it was on.
+func (c *Component) SetFocusStyle(on bool) bool {
+	return c.comp.SetFocusStyle(on)
+}
+
 // WindowManagerPosition returns the offset from the top left corner
 // where the underlying window manager starts.
 func (c *Component) WindowManagerPosition() term.Coordinates {
@@ -1814,6 +1874,12 @@ func (c *Component) OpenPrompt(
 	cfg browserapi.PromptConfig, h handler.PromptHandler,
 ) (browser.Window, bool, error) {
 	return c.comp.OpenPrompt(cfg, h)
+}
+
+// Prompting reports whether a prompt that Prompt or OpenPrompt opened is
+// still open, waiting for an answer.
+func (c *Component) Prompting() bool {
+	return c.comp.Prompting()
 }
 
 // ButtonImages satisfies browser.Prompter.

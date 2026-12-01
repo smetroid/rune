@@ -19,6 +19,7 @@ package ide
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -115,15 +116,6 @@ func Config(cfgfilename string, def DefaultConfig, opts ...Option) (config.Confi
 	return config.MapConfig(cfg.cfg), err
 }
 
-// DefaultConfigTree decodes def into the raw config map the editor uses as the
-// predeclared `config` base when reading a package's .star config during a
-// merge. Headless callers (a host's package manager) pass the result to
-// idepkg.NewProvisioningManager so a .star-based gui.env merge resolves against
-// the same tree the editor would.
-func DefaultConfigTree(def DefaultConfig) (map[string]any, error) {
-	return decodeDefaultConfig(def)
-}
-
 // PkgEditorMode resolves the editor mode exposed to package config.star scripts
 // (the RUNE_EDITOR_MODE predeclared global) from cfg, applying the same
 // normalization the running editor uses: exo resolves to its configured
@@ -205,18 +197,28 @@ func (i *IDE) InputMode() term.InputMode {
 	return i.ideConfig.inputMode()
 }
 
-// SetDefaultAttributes sets the default attributes to be used to fill the screen.
+// ThemeColors are the colours of the GUI's theme that Rune draws with.
+type ThemeColors struct {
+	// Default fills the screen.
+	Default term.Attributes
+	// FocusBackground is the background colour of the window holding the
+	// focus style where the config sets no focus background, or
+	// term.ColorDefault for none.
+	FocusBackground term.Color
+}
+
+// SetThemeColors sets the colours of the theme Rune draws with.
 //
 // It mutates state the event loop and the async workspace builds read,
 // so callers must hold the IDE locker (see WithLocker). Command
 // handlers already run under it; setup code running outside the loop
 // has to take it explicitly.
-func (i *IDE) SetDefaultAttributes(defAttr term.Attributes) {
-	i.root.defAttr = defAttr
+func (i *IDE) SetThemeColors(c ThemeColors) {
+	i.root.defAttr = c.Default
 	// Propagate to every workspace ex so grayscale dimming of unfocused
 	// windows and the command prompt resolves a ColorDefault foreground
 	// against the current theme rather than keeping its native hue.
-	i.workspaceHandler.setDefaultAttr(defAttr)
+	i.workspaceHandler.setThemeColors(c)
 }
 
 // Config returns the configuration loaded by this IDE.
@@ -225,10 +227,11 @@ func (i *IDE) Config() config.Config {
 }
 
 // LoadHUD reads the config file and the images its HUD names, dropping
-// their cached copies, for ApplyHUD to install. It fails when the config
-// does not load. It must not run on the event loop.
-func (i *IDE) LoadHUD(ctx context.Context) (*HUD, error) {
-	return i.workspaceHandler.loadHUD(ctx)
+// their cached copies, for ApplyHUD to install. It reports the images it
+// read to progress, which may be nil. It fails when the config does not
+// load. It must not run on the event loop.
+func (i *IDE) LoadHUD(ctx context.Context, progress Progress) (*HUD, error) {
+	return i.workspaceHandler.loadHUD(ctx, progress)
 }
 
 // ApplyHUD installs hud in every workspace, and in those still loading
@@ -239,6 +242,14 @@ func (i *IDE) LoadHUD(ctx context.Context) (*HUD, error) {
 // only once they fetched it. It must run on the event loop.
 func (i *IDE) ApplyHUD(hud *HUD) (applied bool, signalled int) {
 	return i.workspaceHandler.applyHUD(hud)
+}
+
+// ReloadConfig reads the config file and the files it includes again and
+// applies what the running process can of it, as saving the config does,
+// but even when nothing changed, which reads again the images it names.
+// It notifies as saving does. It must not run on the event loop.
+func (i *IDE) ReloadConfig() {
+	i.workspaceHandler.configChanged(configChangeRequest{source: "configreload", force: true})
 }
 
 // Sounds returns the player for the sounds defined in the `sounds`
@@ -380,12 +391,75 @@ func (i *IDE) Open(file workspaceapi.URI) error {
 	return i.workspaceHandler.openURI(file, true /* focus */)
 }
 
+// OpenAt opens uri in the focused workspace with the cursor at the given
+// 1-based line and column. A line of zero leaves the cursor where it is,
+// and a column of zero starts at the first column. A file URI that names
+// no file is an error rather than a new, empty buffer.
+func (i *IDE) OpenAt(uri workspaceapi.URI, line, col int) error {
+	return i.workspaceHandler.openURIAt(uri, line, col)
+}
+
+// OpenWorkspacePathAt opens path in the focused workspace, where a
+// relative path is relative to the workspace root, with the cursor placed
+// as OpenAt places it. A path that names no file is an error.
+func (i *IDE) OpenWorkspacePathAt(path string, line, col int) error {
+	return i.workspaceHandler.openWorkspacePathAt(path, line, col)
+}
+
 // DispatchCommand runs cmd in the focused workspace, as if it had been
 // typed in the command prompt. Commands that exit the IDE cannot be run
 // this way: the exit signal is only observable on the handler event
 // path, so those must be triggered through their key binding.
 func (i *IDE) DispatchCommand(cmd string, args ...string) error {
 	return i.workspaceHandler.focusEx().dispatchCommand(cmd, args...)
+}
+
+// DispatchCommandLine runs line in the focused workspace as the command
+// prompt runs it when it is typed and entered: the arguments lose their
+// quotes and escapes, unless the command parses them itself.
+//
+// A textrpc.Waiter on ctx is claimed by a command that finishes after
+// DispatchCommandLine returns, which then reports its result on the
+// waiter; an unclaimed waiter means the returned error is the result.
+// Unlike other dispatches, workspaceready and extensionready claim it
+// too, also as steps of an alias, and report once the workspace or
+// extension is ready and their command has finished; so do write,
+// write!, writeall and writeall!, which report once their saves have
+// finished. It must run on the event loop.
+func (i *IDE) DispatchCommandLine(ctx context.Context, line string) error {
+	e := i.workspaceHandler.focusEx()
+	argv := command.SplitCommandLine(line)
+	if len(argv) == 0 {
+		return errors.New("empty command line")
+	}
+	args := argv[1:]
+	if !e.rawArgsCommands[argv[0]] {
+		for n, a := range args {
+			args[n] = command.UnquoteToken(a)
+		}
+	}
+	return e.dispatchCommandCtx(withResultWait(ctx), argv[0], args...)
+}
+
+// ForceExit makes the IDE exit on the next event it handles, without the
+// confirm-exit prompt and whatever buffers are dirty. It must run on the
+// event loop.
+func (i *IDE) ForceExit() {
+	i.workspaceHandler.confirmedForceExit = true
+}
+
+// Loading reports whether a workspace is still loading a file it opened,
+// whose tab shows a placeholder until the editor replaces it. Keys sent
+// before then do not reach the editor. It must run on the event loop.
+func (i *IDE) Loading() bool {
+	return i.workspaceHandler.loading()
+}
+
+// Prompting reports whether a workspace shows a prompt that waits for an
+// answer. A file can load only once a prompt is answered, such as the one
+// that offers to install its grammar. It must run on the event loop.
+func (i *IDE) Prompting() bool {
+	return i.workspaceHandler.prompting()
 }
 
 // Show shows uri in the focused workspace as browser.Browser.Show does,
@@ -566,6 +640,7 @@ func (i *IDE) init(
 		panic("ide.init: nil trust store")
 	}
 	op := newOptions(opts...)
+	op.dataDir = dataDir
 	i.options = op
 
 	defaultCfg := newDefaultConfig(op)
@@ -573,6 +648,7 @@ func (i *IDE) init(
 	var configErr error
 	i.ideConfig, configErr = loadIDEConfig(cfgfilename, op, i.soundRegistry)
 	i.ideConfig.applySounds(i.soundRegistry, dataDir)
+	i.ideConfig.notifyError = i.notifyError
 
 	i.storage = storage
 	i.ideConfig.storage = storageapi.WithPartition(i.storage, "ide")
@@ -689,12 +765,15 @@ func (i *IDE) init(
 
 	i.workspaceHandler = new(workspaceManagerHandler)
 	commandObserver := newCommandObserverRegistry()
-	i.workspaceHandler.packageConfigMergeHook = op.packageConfigMergeHook
+	i.workspaceHandler.configChangeHook = op.configChangeHook
+	i.workspaceHandler.configChange.lastApplied = i.ideConfig.cfg
+	i.workspaceHandler.configChange.lastShaders = readShaderSources(i.ideConfig.shaderFiles())
 	i.workspaceHandler.watchedFilesChangeHook = op.watchedFilesChangeHook
 	i.workspaceHandler.workspaceOpenCompleters = op.workspaceOpenCompleters
 	i.workspaceHandler.trustedWorkspaceConfigs = op.trustedWorkspaceConfigs
 	i.workspaceHandler.tutorialsInstalled = i.onTutorialsInstalled
 	i.workspaceHandler.sessionReopenDisabled = op.disableSessionReopen
+	i.workspaceHandler.extensionStartDelay = randomExtensionStartDelay
 	i.workspaceHandler.sponsorsURL = op.sponsorsURL
 	i.workspaceHandler.onboardingActive = func() bool {
 		return op.startingTutorial != "" || i.tutorial.running()
@@ -705,13 +784,14 @@ func (i *IDE) init(
 		op.extensionRunner, trust, i.locker, op.extensions, func() (ideConfig, error) {
 			// Every reload applies the user config's sounds, which is
 			// how workspacereload and package installs pick them up.
-			cfg, err := reloadConfig(cfgfilename,
+			cfg, err := reloadConfig(cfgfilename, dataDir,
 				op.logo, defaultCfg, i.soundRegistry, op.scheduleFn)
 			cfg.applySounds(i.soundRegistry, dataDir)
 			cfg.storage = i.ideConfig.storage
 			cfg.cellPixelSize = op.cellPixelSize
 			cfg.clip = op.clip
 			cfg.systemOpenURL = op.systemOpenURL
+			cfg.notifyError = i.notifyError
 			return cfg, err
 		}, op.workspaceConfig, op.tabBarOffset,
 		op.rightInset, op.tabBarHeight, op.workspacesIcon, op.workspacesBarHeight,
@@ -784,15 +864,16 @@ func (i *IDE) init(
 	if op.commandDispatchHook != nil {
 		commandObserver.subscribe(funcCommandObserver(op.commandDispatchHook))
 	}
+	// The boot workspace build launched by workspaceHandler.init above
+	// reaches the event loop and the shader runner from its own goroutine
+	// under the locker (subscribeAllEvents, abortPendingBuild ->
+	// stopLoading). Subscribe to events and seed the root under the same
+	// locker so this init does not race those accesses.
+	i.locker.Lock()
 	_ = i.workspaceHandler.SubscribeEvents(
 		textapi.AllEvents(),
 		tutorialEventObserver(i.options.scheduleFn, i.tutorial.observeEvent),
 	)
-	// The boot workspace build launched by workspaceHandler.init above
-	// reaches the shader runner from its own goroutine (e.g.
-	// abortPendingBuild -> stopLoading) under the locker; take it here
-	// too so this init does not race that access.
-	i.locker.Lock()
 	i.root.init(&i.tutorial, i, i.ideConfig.defaultAttr(), shutdownShaderCfg,
 		loadingShaderCfg, openShaderCfg, i.ideConfig.windowFrameCharset())
 	// The screen Rune starts on is the home workspace's, whose wallpaper
@@ -837,7 +918,7 @@ func loadIDEConfig(
 	cfgfilename string, op options, player sounds.Player,
 ) (ideConfig, error) {
 	var cfg ideConfig
-	err := loadConfig(&cfg, cfgfilename,
+	err := loadConfig(&cfg, cfgfilename, op.dataDir,
 		op.logo, newDefaultConfig(op), player,
 		op.scheduleFn)
 	cfg.cellPixelSize = op.cellPixelSize
@@ -854,6 +935,20 @@ func (i *IDE) initRunning() {
 	i.locker.Lock()
 	defer i.locker.Unlock()
 	i.root.runInitShader()
+}
+
+// notifyError shows err to the user from the next tick, so it is safe to
+// call from any goroutine and while drawing.
+func (i *IDE) notifyError(err error) {
+	if i.options.scheduleFn == nil {
+		return
+	}
+	i.options.scheduleFn(func() {
+		if i.workspaceHandler == nil || i.workspaceHandler.notifications == nil {
+			return
+		}
+		_, _ = i.workspaceHandler.notifications.current().Notify(browserapi.LevelError, "%v", err)
+	})
 }
 
 // startupIntro returns the intro Ready plays, reporting false when it

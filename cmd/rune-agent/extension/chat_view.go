@@ -37,10 +37,13 @@ const chatClosedText = "Chat closed."
 // chatView shows a chat session in a tab. It has a dialoguetui component
 // and handler of its own, so its size, scroll, selection, compose input,
 // history, collapse mode and hovers are its own, and shows the rest as
-// the session's log tells it.
+// the session's log tells it. A preview shows it to a viewer of its own
+// instead, such as the host's status inbox: it takes no input and
+// answers no prompt.
 type chatView struct {
-	s   *chatSession
-	uri workspaceapi.URI
+	s       *chatSession
+	uri     workspaceapi.URI
+	preview bool
 	// ctx ends when the view closes. The view outlives its session,
 	// which may end before.
 	ctx    context.Context
@@ -77,12 +80,13 @@ type chatSender interface {
 	send(ev dialoguetui.MessageEvent) bool
 }
 
-func newChatView(s *chatSession, uri workspaceapi.URI) *chatView {
+func newChatView(s *chatSession, uri workspaceapi.URI, preview bool) *chatView {
 	h := s.h
 	ctx, cancel := context.WithCancel(h.ctx)
 	v := &chatView{
 		s:        s,
 		uri:      uri,
+		preview:  preview,
 		ctx:      ctx,
 		cancel:   cancel,
 		asking:   -1,
@@ -99,7 +103,9 @@ func newChatView(s *chatSession, uri workspaceapi.URI) *chatView {
 		dialoguetui.WithCommandEcho(),
 		dialoguetui.WithSubmitQueue(s),
 	)
-	go debug.CapturePanicReport(v.submits)
+	if !preview {
+		go debug.CapturePanicReport(v.submits)
+	}
 	return v
 }
 
@@ -124,6 +130,12 @@ func (v *chatView) content() browserapi.Handler {
 	return browserapi.FuncHandler(chatViewHandler{Handler: handler.Wrap(v.handler, v.handle), v: v}, v.close)
 }
 
+// previewContent returns the view as a preview, which drops its input.
+// Closing it closes the view.
+func (v *chatView) previewContent() browserapi.Handler {
+	return browserapi.FuncHandler(handler.Wrap(v.handler, func(term.Event) (bool, bool) { return false, false }), v.close)
+}
+
 // chatViewHandler is a view as the content of its tab, which the host
 // shows once it draws it.
 type chatViewHandler struct {
@@ -146,8 +158,10 @@ func (v *chatView) reportTab() {
 
 // handle makes Ctrl-C cancel the running turn once the chat had its say:
 // it first dismisses a prompt or clears the compose input. An open '#'
-// completion band owns Ctrl-C. The view of a session that ended closes
-// its tab on the next event, as an extension cannot close a tab itself.
+// completion band owns Ctrl-C, and so does a prompt answered in the
+// compose input, where Ctrl-C goes back to the options the turn awaits.
+// The view of a session that ended closes its tab on the next event, as
+// an extension cannot close a tab itself.
 func (v *chatView) handle(ev term.Event) (exit, handled bool) {
 	s := v.s
 	if s.isEnded() {
@@ -163,10 +177,10 @@ func (v *chatView) handle(ev term.Event) (exit, handled bool) {
 		return v.handler.Handle(ev)
 	}
 	v.mu.Lock()
-	completing := v.comp.CompletionOpen()
+	owned := v.comp.CompletionOpen() || v.comp.PromptInputMode()
 	v.mu.Unlock()
 	exit, _ = v.handler.Handle(ev)
-	if completing {
+	if owned {
 		return exit, true
 	}
 	if s.interrupt() {
@@ -273,7 +287,9 @@ func (v *chatView) askNextLocked() {
 	ch := make(chan []string, 1)
 	v.asking, v.askingEvent = p.ID, p.Event
 	v.addPromptLocked(p.Event, ch)
-	go debug.CapturePanicReport(func() { v.answer(p.ID, ch) })
+	if !v.preview {
+		go debug.CapturePanicReport(func() { v.answer(p.ID, ch) })
+	}
 }
 
 func (v *chatView) addPromptLocked(ev *dialoguetui.MessageEvent, ch chan<- []string) {
@@ -325,8 +341,8 @@ func (v *chatView) upsertAttachment(a dialoguetui.Attachment) {
 	_ = v.s.h.p.Interrupt(v.ctx)
 }
 
-// restyle draws the view with the status bar, compose box frame and
-// compose box colours of style, whose frame images by URI are
+// restyle draws the view with the status bar, compose box frame, compose
+// box colours and focus style of style, whose frame images by URI are
 // frameImages.
 func (v *chatView) restyle(style dialoguetui.ComponentConfig, frameImages map[string]stdimage.Image) {
 	v.mu.Lock()
@@ -334,6 +350,7 @@ func (v *chatView) restyle(style dialoguetui.ComponentConfig, frameImages map[st
 	v.comp.SetStatusBarConfig(style.StatusBar)
 	v.comp.SetInputBoxFrameCharSet(style.InputBox.FrameCharSet, frameImages)
 	v.comp.SetInputBoxColors(style.InputBox.FrameAttr, style.InputBox.ContentAttr, style.InputBackgroundColor)
+	v.comp.SetFocusStyle(style.Focus)
 }
 
 // end tells the view its session ended.

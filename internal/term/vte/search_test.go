@@ -14,26 +14,20 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//go:build e2e
-
 package vte
 
 import (
-	"context"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/unstablebuild/rune-go-sdk/api/config"
 	"github.com/unstablebuild/rune-go-sdk/api/textapi"
-	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/handler/searchbox"
+	"unstable.build/rune/internal/term/vsh/vshtest"
 	"unstable.build/rune/internal/text/standard"
-	"unstable.build/rune/internal/workspace"
 )
 
 var (
@@ -304,20 +298,11 @@ func TestVTESearchIsFindOnly(t *testing.T) {
 
 func newSearchHandler(t *testing.T, cfg Config) *Handler {
 	t.Helper()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
-	uri, err := workspaceapi.CurrentUserHostURI(os.TempDir())
-	require.NoError(t, err)
-	scheme, err := workspace.NewFileScheme(ctx, config.NopConfig(), uri)
-	require.NoError(t, err)
-	t.Cleanup(func() { scheme.Close() })
-
+	f := vshtest.New(t, vshtest.Options{})
 	cfg.WidthHint, cfg.HeightHint = 20, 10
 	cfg.CommandAndArgs = []string{"sh"}
 	handler, err := NewHandler(nopEventPublisher{}, nopNotifications{},
-		scheme, scheme, nopTabManager{}, cfg)
+		f.Exec, f.Exec, nopTabManager{}, cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { handler.Close() })
 	handler.Resize(20, 10)
@@ -384,10 +369,7 @@ func TestHandlerSearchOpensWhileInViMode(t *testing.T) {
 	cfg.Search = testSearchConfig()
 	handler := newSearchHandler(t, cfg)
 
-	// drives the same transition <esc> triggers, without the real bell
-	// round-trip: that entry path is exercised elsewhere, and reading
-	// its unsynchronized completion here would race with this goroutine
-	handler.enterViMode(term.Coordinates{})
+	handler.Handle(term.Event{Type: term.EventKey, Key: term.KeyEsc})
 	require.True(t, handler.viMode)
 
 	_, handled := handler.Handle(term.Event{Type: term.EventKey, Mod: term.ModMeta, Ch: 'f'})
@@ -504,13 +486,24 @@ func TestHandlerSearchOverlayCroppedTopStaysUsable(t *testing.T) {
 	assert.False(t, handled, "an un-dragged release is a no-op for the input")
 }
 
-func waitForScrollback(t *testing.T, h *Handler, want string) {
+// waitForOutput waits for the shell to print a row that reads output and
+// then its next prompt. The tty echoes the typed command before the shell
+// even starts, so finding the text anywhere does not mean the shell ran it.
+func waitForOutput(t *testing.T, h *Handler, output string) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		scroll, mu := h.comp.PrimaryScroll()
-		mu.Lock()
-		defer mu.Unlock()
-		return strings.Contains(scroll.Buffer().String(), want)
+		rows := strings.Split(scrollbackContent(h), "\n")
+		for i, row := range rows {
+			if strings.TrimRight(row, "\x00 ") != output {
+				continue
+			}
+			for _, next := range rows[i+1:] {
+				if strings.HasSuffix(strings.TrimRight(next, "\x00 "), "$") {
+					return true
+				}
+			}
+		}
+		return false
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
@@ -540,7 +533,7 @@ func TestHandlerSearchResultsStayUntilDismissed(t *testing.T) {
 
 			_, err := handler.comp.pty.Master.Write([]byte("printf 'needle\\n'\n"))
 			require.NoError(t, err)
-			waitForScrollback(t, handler, "needle")
+			waitForOutput(t, handler, "needle")
 
 			_, handled := handler.Handle(term.Event{Type: term.EventKey, Mod: term.ModMeta, Ch: 'f'})
 			require.True(t, handled)
@@ -570,7 +563,7 @@ func TestHandlerSearchOpenCtrlCClosesInsteadOfInterrupting(t *testing.T) {
 
 	_, err := handler.comp.pty.Master.Write([]byte("printf 'needle\\n'\n"))
 	require.NoError(t, err)
-	waitForScrollback(t, handler, "needle")
+	waitForOutput(t, handler, "needle")
 
 	_, handled := handler.Handle(term.Event{Type: term.EventKey, Mod: term.ModMeta, Ch: 'f'})
 	require.True(t, handled)
@@ -605,7 +598,7 @@ func TestHandlerSearchViewSelection(t *testing.T) {
 
 	_, err := handler.comp.pty.Master.Write([]byte("printf 'needle\\n'\n"))
 	require.NoError(t, err)
-	waitForScrollback(t, handler, "needle")
+	waitForOutput(t, handler, "needle")
 
 	handler.Handle(term.Event{Type: term.EventKey, Mod: term.ModMeta, Ch: 'f'})
 	require.True(t, handler.searchOpen())
@@ -645,7 +638,7 @@ func TestHandlerSearchOverlayHidesContentUnderneath(t *testing.T) {
 	handler.Resize(80, 24)
 
 	_, err := handler.comp.pty.Master.Write(
-		[]byte("yes " + strings.Repeat("x", 70) + " | head -40\n"))
+		[]byte("i=0; while [ $i -lt 40 ]; do echo " + strings.Repeat("x", 70) + "; i=$((i+1)); done\n"))
 	require.NoError(t, err)
 	// The echoed command line also contains the needle, so wait for the
 	// output lines themselves rather than the first occurrence.

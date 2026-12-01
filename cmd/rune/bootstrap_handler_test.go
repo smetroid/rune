@@ -23,24 +23,34 @@ import (
 	"image/color"
 	"image/png"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/unstablebuild/rune-go-sdk/api/browserapi"
 	"github.com/unstablebuild/rune-go-sdk/api/storageapi/storagestub"
+	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
+	"github.com/unstablebuild/rune-go-sdk/clipboard"
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"github.com/unstablebuild/tcell/v3"
+	"unstable.build/rune/internal/browser"
 	"unstable.build/rune/internal/handler/handlertest"
 	"unstable.build/rune/internal/handler/quickmenu"
 	"unstable.build/rune/internal/ide"
-	"unstable.build/rune/internal/ide/starlarkconfig"
+	"unstable.build/rune/internal/ide/hostenv"
+	"unstable.build/rune/internal/ide/idepkg/pkgtrust"
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/term/gui"
 	"unstable.build/rune/internal/term/gui/glassbar"
+	"unstable.build/rune/internal/text"
+	"unstable.build/rune/internal/text/textrpc"
 )
 
 // fakeHandler counts calls to each tui.Handler method so tests can
@@ -460,7 +470,7 @@ func TestApplyInitialThemeAttrHoldsEventLoopLock(t *testing.T) {
 	b.mu.Lock()
 	go func() {
 		defer close(done)
-		b.applyInitialThemeAttr(b.realIDE)
+		b.applyInitialThemeColors(b.realIDE)
 	}()
 
 	select {
@@ -525,14 +535,13 @@ func TestBootstrapIDEsFetchSponsorsFromAPI(t *testing.T) {
 	}
 }
 
-func TestGUIThemesLiveApplyHook(t *testing.T) {
+func TestConfigChangeHookAppliesThemes(t *testing.T) {
 	const (
 		envKey    = "RUNE_TEST_LIVE_APPLY_THEMES_ENV"
 		envVal    = "/from/theme/package"
 		themeDiff = "gui:\n  themes:\n    livetest:\n" +
 			"      foreground: '#112233'\n      background: '#445566'\n"
 	)
-	livetest := map[string]any{"foreground": "#112233", "background": "#445566"}
 	writeYAML := func(gui string) func(t *testing.T, path string) {
 		return func(t *testing.T, path string) {
 			require.NoError(t, os.WriteFile(path, []byte("editor:\n  mode: modal\n"+gui), 0o644))
@@ -540,51 +549,56 @@ func TestGUIThemesLiveApplyHook(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		filename    string
-		initial     string
-		writeMerged func(t *testing.T, path string)
-		diff        string
-		withoutGUI  bool
-		wantPaths   [][]string
+		name         string
+		filename     string
+		initial      string
+		writeChanged func(t *testing.T, path string)
+		diff         string
+		withoutGUI   bool
+		wantPaths    [][]string
 	}{
 		{
-			name:        "yaml config",
-			filename:    configFilename,
-			initial:     "editor:\n  mode: modal\n",
-			writeMerged: writeYAML(themeDiff),
-			diff:        themeDiff,
-			wantPaths:   [][]string{{"gui", "themes"}},
+			name:         "yaml config",
+			filename:     configFilename,
+			initial:      "editor:\n  mode: modal\n",
+			writeChanged: writeYAML(themeDiff),
+			diff:         themeDiff,
+			wantPaths:    ide.HUDLivePaths,
 		},
 		{
-			name:     "starlark config",
+			name:     "starlark config including a package config",
 			filename: configStarFilename,
 			initial:  "config[\"terminal\"][\"initial_reservoir\"] = 2\n",
-			writeMerged: func(t *testing.T, path string) {
-				require.NoError(t, starlarkconfig.WriteManagedConfigFileAtomic(path, map[string]any{
-					"gui": map[string]any{"themes": map[string]any{"livetest": livetest}},
-				}))
+			writeChanged: func(t *testing.T, path string) {
+				etc := filepath.Join(filepath.Dir(path), "etc")
+				require.NoError(t, os.MkdirAll(etc, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(etc, "theme.yaml"),
+					[]byte(themeDiff), 0o644))
+				require.NoError(t, os.WriteFile(path, []byte(
+					"include(\"$RUNE_DATADIR/etc/theme.yaml\")\n"+
+						"config[\"terminal\"][\"initial_reservoir\"] = 2\n"), 0o644))
 			},
 			diff:      themeDiff,
-			wantPaths: [][]string{{"gui", "themes"}},
+			wantPaths: ide.HUDLivePaths,
 		},
 		{
-			name:        "no GUI attached",
-			filename:    configFilename,
-			initial:     "editor:\n  mode: modal\n",
-			writeMerged: writeYAML(themeDiff),
-			diff:        themeDiff,
-			withoutGUI:  true,
+			name:         "no GUI attached",
+			filename:     configFilename,
+			initial:      "editor:\n  mode: modal\n",
+			writeChanged: writeYAML(themeDiff),
+			diff:         themeDiff,
+			withoutGUI:   true,
+			wantPaths:    ide.HUDLivePaths,
 		},
 		{
 			name:     "env and themes",
 			filename: configFilename,
 			initial:  "editor:\n  mode: modal\n",
-			writeMerged: writeYAML("gui:\n  env:\n    " + envKey + ": " + envVal + "\n" +
+			writeChanged: writeYAML("gui:\n  env:\n    " + envKey + ": " + envVal + "\n" +
 				"  themes:\n    livetest:\n      foreground: '#112233'\n      background: '#445566'\n"),
 			diff: "gui:\n  env:\n    " + envKey + ": " + envVal + "\n" +
 				"  themes:\n    livetest:\n      foreground: '#112233'\n      background: '#445566'\n",
-			wantPaths: [][]string{{"gui", "env"}, {"gui", "themes"}},
+			wantPaths: append([][]string{{"gui", "env"}}, ide.HUDLivePaths...),
 		},
 	}
 	for _, tt := range tests {
@@ -595,6 +609,7 @@ func TestGUIThemesLiveApplyHook(t *testing.T) {
 
 			b := newConfiguredBootstrapForEnvTest(t, tt.filename, tt.initial, t.TempDir())
 			var startupThemes []string
+			var startupTheme string
 			if !tt.withoutGUI {
 				guiCfg, ok, err := getGUIConfig(b.config())
 				require.NoError(t, err)
@@ -604,12 +619,15 @@ func TestGUIThemesLiveApplyHook(t *testing.T) {
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = g.Close() })
 				b.attachGUI(g, false)
+				// Startup applies the GUI config once the GUI is attached.
+				reloadHUD(t, b)
 				startupThemes = g.Themes()
+				startupTheme = g.Theme()
 				require.NotEmpty(t, startupThemes, "the built-in themes are available at startup")
 			}
-			tt.writeMerged(t, b.configPath)
+			tt.writeChanged(t, b.configPath)
 
-			result, err := b.packageConfigMergeHook(mergeEvent(t, tt.diff))
+			result, err := b.configChangeHook(configChange(t, tt.diff))
 			require.NoError(t, err)
 			assert.ElementsMatch(t, tt.wantPaths, result.LivePaths)
 			if tt.withoutGUI {
@@ -621,23 +639,33 @@ func TestGUIThemesLiveApplyHook(t *testing.T) {
 				defer b.mu.Unlock()
 				return slices.Contains(b.g.Themes(), "livetest")
 			}, 10*time.Second, 10*time.Millisecond,
-				"a theme merged by a package install must be available without a restart")
+				"a theme a package installs must be available without a restart")
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			assert.Subset(t, b.g.Themes(), startupThemes,
 				"the reloaded set keeps the themes available at startup")
-			assert.Empty(t, b.g.Theme(), "installing a theme must not switch the active one")
+			assert.Equal(t, startupTheme, b.g.Theme(), "installing a theme must not switch the active one")
 			_, err = b.g.SetTheme("livetest")
 			require.NoError(t, err)
 		})
 	}
 }
 
+func TestConfigChangeHookAfterCloseAppliesNothing(t *testing.T) {
+	b := newConfiguredBootstrapForEnvTest(t, configFilename,
+		"editor:\n  mode: modal\n", t.TempDir())
+	require.NoError(t, b.Close())
+
+	result, err := b.configChangeHook(configChange(t, "gui:\n  quick_menu: []\n"))
+	require.NoError(t, err)
+	assert.Empty(t, result.LivePaths, "a closed IDE has no HUD to reload")
+}
+
 // reloadHUD runs the reload that runectl screenshot asks for, and waits
 // for the tick that applies it.
 func reloadHUD(t *testing.T, b *bootstrapHandler) {
 	t.Helper()
-	b.reloadHUDAndScreenshot(b.realIDE)
+	b.reloadHUDAndScreenshot(b.realIDE, func(string, error) {})
 	applied := make(chan struct{})
 	require.True(t, b.scheduleNextTick(func() { close(applied) }))
 	select {
@@ -780,27 +808,141 @@ func TestQuickMenuCommandWorksOnceAReloadAddsSprites(t *testing.T) {
 	assert.Zero(t, b.realIDE.RightInset())
 }
 
-func TestThemeReloadCommandAppliesHUD(t *testing.T) {
+func TestConfigReloadCommandAppliesHUD(t *testing.T) {
 	b := newConfiguredBootstrapForEnvTest(t, configFilename,
 		"editor:\n  mode: modal\ngui:\n  quick_menu: []\n", t.TempDir())
-	require.NoError(t, b.subscribeThemeReloadCommand(b.realIDE))
+	require.NoError(t, b.subscribeConfigReloadCommand(b.realIDE))
 	const sprite = "file:///nonexistent/open.png"
 	require.NoError(t, os.WriteFile(b.configPath, []byte("editor:\n  mode: modal\n"+
 		"gui:\n  quick_menu:\n    - {title: Open Project, command: workspaceopen, "+
 		"sprite: {idle: "+sprite+"}}\n"), 0o644))
+	reload := func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		require.NoError(t, b.realIDE.DispatchCommand(cmdConfigReload))
+	}
+	bar := func() any {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.quickMenuBar
+	}
 
-	b.mu.Lock()
-	require.NoError(t, b.realIDE.DispatchCommand(cmdThemeReload))
-	b.mu.Unlock()
-
+	reload()
 	require.Eventually(t, func() bool {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		return len(b.quickMenu) == 1 && b.quickMenu[0].Sprite.Idle == sprite
-	}, 10*time.Second, 10*time.Millisecond, "themereload must apply the config's HUD")
+	}, 10*time.Second, 10*time.Millisecond, "configreload must apply the config's HUD")
+	b.mu.Lock()
+	assert.Equal(t, quickMenuColumnCells, b.realIDE.RightInset())
+	b.mu.Unlock()
+
+	// The watcher saw the save too, and its reload may still be applying.
+	var before any
+	require.Eventually(t, func() bool {
+		prev := before
+		before = bar()
+		return before == prev
+	}, 10*time.Second, 500*time.Millisecond)
+	reload()
+	require.Eventually(t, func() bool { return bar() != before },
+		10*time.Second, 10*time.Millisecond,
+		"configreload must apply the HUD again, rebuilding the bar, when nothing changed")
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	assert.Equal(t, quickMenuColumnCells, b.realIDE.RightInset())
+	require.Len(t, b.quickMenu, 1)
+	assert.Equal(t, sprite, b.quickMenu[0].Sprite.Idle)
+}
+
+func TestScreenshotCommand(t *testing.T) {
+	const sprite = "file:///nonexistent/open.png"
+	tests := []struct {
+		name        string
+		args        []string
+		wantErr     string
+		wantClaimed bool
+		// wantResult is a substring of the error the waiter receives.
+		wantResult  string
+		wantApplied bool
+	}{
+		{name: "unexpected argument", args: []string{"--now"}, wantErr: "expected [--reload]"},
+		{name: "too many arguments", args: []string{"--reload", "x"}, wantErr: "expected [--reload]"},
+		{name: "no GUI", wantErr: "screenshots require GUI mode"},
+		{name: "reload answers the waiter after applying the HUD", args: []string{"--reload"},
+			wantClaimed: true, wantResult: "screenshots require GUI mode", wantApplied: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newConfiguredBootstrapForEnvTest(t, configFilename,
+				"editor:\n  mode: modal\ngui:\n  quick_menu: []\n", t.TempDir())
+			require.NoError(t, b.subscribeScreenshotCommand(b.realIDE))
+			require.NoError(t, os.WriteFile(b.configPath, []byte("editor:\n  mode: modal\n"+
+				"gui:\n  quick_menu:\n    - {title: Open Project, command: workspaceopen, "+
+				"sprite: {idle: "+sprite+"}}\n"), 0o644))
+
+			w := &textrpc.Waiter{Ch: make(chan error, 1)}
+			line := strings.Join(append([]string{cmdScreenshot}, tt.args...), " ")
+			b.mu.Lock()
+			err := b.realIDE.DispatchCommandLine(
+				textrpc.ContextWithWaiter(context.Background(), w), line)
+			b.mu.Unlock()
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.wantClaimed, w.Claimed)
+			if !tt.wantClaimed {
+				return
+			}
+			select {
+			case err := <-w.Ch:
+				require.ErrorContains(t, err, tt.wantResult)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the screenshot did not report")
+			}
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			applied := len(b.quickMenu) == 1 && b.quickMenu[0].Sprite.Idle == sprite
+			assert.Equal(t, tt.wantApplied, applied, "the HUD must be applied before the screenshot")
+		})
+	}
+}
+
+func TestTakeScreenshotReportsOnce(t *testing.T) {
+	tests := []struct {
+		name    string
+		reload  bool
+		accept  bool
+		wantErr error
+	}{
+		{name: "not queued", wantErr: errScreenshotNotQueued},
+		{name: "reload not queued", reload: true, wantErr: errScreenshotNotQueued},
+		{name: "taken on the next tick", accept: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var queued []func()
+			b := &bootstrapHandler{publishEvent: func(ev term.Event) bool {
+				if tt.accept {
+					queued = append(queued, ev.UserFunc)
+				}
+				return tt.accept
+			}}
+			var got []error
+			b.takeScreenshot(tt.reload, func(_ string, err error) { got = append(got, err) })
+			for _, f := range queued {
+				f()
+			}
+			require.Len(t, got, 1)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, got[0], tt.wantErr)
+				return
+			}
+			// Without a GUI the tick reports why it took none.
+			require.ErrorContains(t, got[0], "screenshots require GUI mode")
+		})
+	}
 }
 
 func TestReloadHUDAppliesChangedVolumeAndTheme(t *testing.T) {
@@ -856,6 +998,43 @@ func TestReloadHUDAppliesChangedVolumeAndTheme(t *testing.T) {
 	}
 }
 
+func TestPreviewThemeHandsTheThemeColorsOver(t *testing.T) {
+	original := tcell.GetColorValues()
+	t.Cleanup(func() { tcell.SetColorValues(original) })
+	b := newConfiguredBootstrapForEnvTest(t, configFilename, "editor:\n  mode: modal\n"+
+		"gui:\n  themes:\n"+
+		"    livea: {foreground: '#112233', background: '#445566', focus_background: '#778899'}\n"+
+		"    liveb: {foreground: '#aabbcc', background: '#ddeeff'}\n",
+		t.TempDir())
+	guiCfg, ok, err := getGUIConfig(b.config())
+	require.NoError(t, err)
+	require.True(t, ok)
+	themes := getGUIColorThemes(b.browser(), guiCfg)
+	g, err := gui.New(b, gui.WithColorThemes("", themes))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = g.Close() })
+	b.attachGUI(g, false)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	before, err := b.g.SetTheme("liveb")
+	require.NoError(t, err)
+	b.realIDE.SetThemeColors(themeColors(before))
+	_, restore, ok := b.previewTheme(cmdThemeColors, "livea")
+	require.True(t, ok)
+	assert.Equal(t, "livea", b.g.Theme())
+	assert.Equal(t, themeColors(themes["livea"]).Default, b.realIDE.DefaultAttributes(),
+		"the preview hands the theme's colours over")
+
+	restore()
+	assert.Equal(t, "liveb", b.g.Theme())
+	assert.Equal(t, themeColors(before).Default, b.realIDE.DefaultAttributes(),
+		"the end of the preview hands the colours before back")
+
+	_, _, ok = b.previewTheme(cmdThemeColors, "missing")
+	assert.False(t, ok, "a theme the GUI doesn't have previews nothing")
+}
+
 func TestReloadHUDAppliesAppIcon(t *testing.T) {
 	dir := t.TempDir()
 	iconPath := filepath.Join(dir, "icon.png")
@@ -903,7 +1082,7 @@ func TestApplyHUDIgnoresTheGUIConfigOfAnOlderHUD(t *testing.T) {
 	load := func(volume string) *ide.HUD {
 		require.NoError(t, os.WriteFile(b.configPath, []byte("editor:\n  mode: modal\n"+
 			"gui:\n  sound_volume: "+volume+"\n"), 0o644))
-		hud, err := b.realIDE.LoadHUD(ctx)
+		hud, err := b.realIDE.LoadHUD(ctx, nil)
 		require.NoError(t, err)
 		return hud
 	}
@@ -942,7 +1121,7 @@ func TestQueueScreenshotWaitsForSignalledExtensions(t *testing.T) {
 					pending = f
 				},
 			}
-			b.queueScreenshot(tt.signalled)
+			b.queueScreenshot(tt.signalled, func(string, error) {})
 			assert.Equal(t, tt.wantWait, waited)
 			if tt.wantWait == nil {
 				assert.Equal(t, 1, queued, "queued on the next tick")
@@ -954,4 +1133,213 @@ func TestQueueScreenshotWaitsForSignalledExtensions(t *testing.T) {
 			assert.Equal(t, 1, queued)
 		})
 	}
+}
+
+// newBootstrapForWorkspace builds a bootstrap handler whose workspace is
+// the given directory, and the URLs it opens in the browser.
+func newBootstrapForWorkspace(
+	t *testing.T, workspace string,
+) (*bootstrapHandler, *[]string) {
+	t.Helper()
+
+	dataDir := t.TempDir()
+	configPath := filepath.Join(dataDir, "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(
+		"editor:\n  mode: modal\nupgrade:\n  auto_check_enabled: false\n"), 0o644))
+
+	restoreFlags := overrideBootstrapFlags(t, bootstrapFlagOverrides{
+		dataPath:       dataDir,
+		configPath:     configPath,
+		websiteAddress: "https://rune.test",
+	})
+	t.Cleanup(restoreFlags)
+
+	mu := new(sync.Mutex)
+	// b is set under mu, which the pump holds when it handles a key.
+	var b *bootstrapHandler
+	pump, stopPump := newBootstrapPublishPump(mu, func(ev term.Event) {
+		if b != nil {
+			b.Handle(ev)
+		}
+	})
+	// The host loop does not run scheduled callbacks during ide.New;
+	// hold them until construction returns, as runGUI's guiPublisher does.
+	var publisher guiPublisher
+	publishEvent := publisher.publish
+
+	rootCfg, err := ide.Config(configPath, runeDefaultConfig())
+	require.NoError(t, err)
+
+	var opened []string
+	soundOutput := gui.NewSounds()
+	soundOutput.SetMuted(true)
+	built, err := newBootstrapHandler(
+		dataDir, configPath, workspace, "", /* shellRCDir */
+		hostenv.New(dataDir, ""), nil, nil,
+		ide.FuncExtensionsRunner(testE2EExtensionsRunner),
+		mu, publishEvent, nil, /* cellPixelSize */
+		func(u *url.URL) error {
+			opened = append(opened, u.String())
+			return nil
+		},
+		clipboard.NewInMemory(), soundOutput,
+		dataDir, rootCfg, pkgtrust.NewStore(),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = built.Close() })
+	t.Cleanup(stopPump)
+	require.NotNil(t, built.realIDE, "the workspace must give the handler a real IDE")
+	mu.Lock()
+	b = built
+	mu.Unlock()
+	publisher.attach(pumpPublisher(pump))
+	built.realIDE.WaitWorkspaces()
+	return built, &opened
+}
+
+type pumpPublisher func(term.Event) bool
+
+func (p pumpPublisher) PublishEvent(ev term.Event) bool { return p(ev) }
+
+// tabLister is the part of the browser the link test needs.
+type tabLister interface {
+	Tabs() []*browser.Tab
+}
+
+// tabsOf returns the URIs of the tabs the browser holds.
+func tabsOf(t *testing.T, b *bootstrapHandler) []workspaceapi.URI {
+	t.Helper()
+	lister, ok := b.browser().(tabLister)
+	require.True(t, ok, "the browser must list its tabs")
+	var uris []workspaceapi.URI
+	for _, tab := range lister.Tabs() {
+		uris = append(uris, tab.URI())
+	}
+	return uris
+}
+
+// cursorOf returns the editor cursor of the tab holding the given URI.
+// It fails when no tab holds the URI or when the tab is not an editor.
+func cursorOf(t *testing.T, b *bootstrapHandler, uri workspaceapi.URI) term.Coordinates {
+	t.Helper()
+	lister, ok := b.browser().(tabLister)
+	require.True(t, ok, "the browser must list its tabs")
+	for _, tab := range lister.Tabs() {
+		if tab.URI() != uri {
+			continue
+		}
+		h, ok := tab.Handler().(text.Handler)
+		require.True(t, ok, "the tab must hold an editor")
+		return h.CursorAtScroll()
+	}
+	t.Fatalf("no tab holds %s", uri)
+	return term.Coordinates{}
+}
+
+func TestBootstrapLinkObserverOpensBarePaths(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "a"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "a", "b.go"),
+		[]byte("one\ntwo\nthree\n"), 0o644))
+
+	b, _ := newBootstrapForWorkspace(t, root)
+
+	// The IDE runs on the event loop, which holds its mutex.
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	// A bare path opens the file the path names.
+	require.NoError(t, b.openLink(gui.Link{Path: "a/b.go", Line: 3, Col: 2}))
+
+	uri, err := workspaceapi.ParseURI("file://" + filepath.Join(root, "a", "b.go"))
+	require.NoError(t, err)
+	assert.Contains(t, tabsOf(t, b), uri,
+		"the linked file must be open in a tab")
+	// The position is 1-based, so line 3 and column 2 land the cursor on
+	// row 2, column 1.
+	assert.Equal(t, term.Coordinates{Y: 2, X: 1}, cursorOf(t, b, uri),
+		"the link's line and column must place the cursor")
+
+	// A link with a line but no column starts at the first column.
+	require.NoError(t, b.openLink(gui.Link{Path: "a/b.go", Line: 2}))
+	assert.Equal(t, term.Coordinates{Y: 1, X: 0}, cursorOf(t, b, uri),
+		"a link with no column must start at the first column")
+
+	// A link with no position leaves the cursor where it was.
+	require.NoError(t, b.openLink(gui.Link{Path: "a/b.go"}))
+	assert.Equal(t, term.Coordinates{Y: 1, X: 0}, cursorOf(t, b, uri),
+		"a link with no position must not move the cursor")
+
+	// A path that names no file is reported and opens no tab.
+	err = b.openLink(gui.Link{Path: "missing.go", Line: 1})
+	require.Error(t, err, "a path that names no file must be reported")
+
+	missing, err := workspaceapi.ParseURI("file://" + filepath.Join(root, "missing.go"))
+	require.NoError(t, err)
+	assert.NotContains(t, tabsOf(t, b), missing,
+		"a path that names no file must open no tab")
+
+	// linkObserver, which the GUI calls, has no caller to return the
+	// error to, so it raises it as a notification instead.
+	notes := &recordingNotifications{}
+	b.notifications = notes
+	b.linkObserver(gui.Link{Path: "missing.go", Line: 1})
+	b.linkObserver(gui.Link{URL: mustParseURL(t, missing.String())})
+	assert.NotContains(t, tabsOf(t, b), missing,
+		"linkObserver must not open a tab for a missing file")
+	require.Len(t, notes.notes, 2, "each missing file must raise one notification")
+	for _, note := range notes.notes {
+		assert.Equal(t, browserapi.LevelError, note.level)
+		assert.Contains(t, note.msg, "missing.go")
+	}
+}
+
+func TestBootstrapLinkObserverOpensURLs(t *testing.T) {
+	root := t.TempDir()
+	b, opened := newBootstrapForWorkspace(t, root)
+
+	// The IDE runs on the event loop, which holds its mutex.
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	// An http link opens in the browser, not in the editor. Go through
+	// linkObserver, which is what the GUI calls, so the notification
+	// wrapper is exercised too.
+	b.linkObserver(gui.Link{URL: mustParseURL(t, "https://example.com")})
+	assert.Equal(t, []string{"https://example.com/"}, *opened)
+	assert.Empty(t, tabsOf(t, b), "a url link must open no tab")
+
+	// A file link opens in the editor, and opening it again at a
+	// position reuses the tab and moves the cursor.
+	require.NoError(t, os.WriteFile(filepath.Join(root, "a.go"),
+		[]byte("package main\n\nfunc main() {\n\tprintln()\n}\n"), 0o644))
+	uri, err := workspaceapi.ParseURI("file://" + filepath.Join(root, "a.go"))
+	require.NoError(t, err)
+	link := gui.Link{URL: mustParseURL(t, uri.String()), Path: uri.Path()}
+	require.NoError(t, b.openLink(link))
+	assert.Equal(t, []workspaceapi.URI{uri}, tabsOf(t, b),
+		"a file link must open the file in a tab")
+
+	link.Line, link.Col = 3, 2
+	require.NoError(t, b.openLink(link))
+	assert.Equal(t, []workspaceapi.URI{uri}, tabsOf(t, b),
+		"re-opening the same file at a position must keep a single tab")
+	assert.Equal(t, term.Coordinates{Y: 2, X: 1}, cursorOf(t, b, uri),
+		"the link's line and column must place the cursor")
+
+	// A file link that names no file is reported rather than opening an
+	// empty buffer, the way a bare path is.
+	missing, err := workspaceapi.ParseURI("file://" + filepath.Join(root, "gone.go"))
+	require.NoError(t, err)
+	assert.Error(t, b.openLink(gui.Link{URL: mustParseURL(t, missing.String())}),
+		"a file link to a missing file must be reported")
+	assert.NotContains(t, tabsOf(t, b), missing,
+		"a missing file must open no tab")
+}
+
+func mustParseURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	require.NoError(t, err)
+	return u
 }

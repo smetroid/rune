@@ -87,6 +87,101 @@ func TestBufferWriterSetCellOutOfBounds(t *testing.T) {
 	}
 }
 
+func TestBufferWriterSetCellKeepsBackground(t *testing.T) {
+	teal := term.NewRGBColor(0, 128, 128)
+	plum := term.NewRGBColor(128, 0, 128)
+	white := term.NewRGBColor(255, 255, 255)
+	pos := term.Coordinates{X: 1, Y: 1}
+	keep := term.NewCell('x', 1, term.Attributes{Fg: white, Bg: plum, Attrs: term.AttrBold | term.AttrKeepBackground})
+
+	for _, tt := range []struct {
+		name     string
+		existing term.Cell
+		want     term.Cell
+	}{
+		{
+			name:     "coloured background underneath",
+			existing: term.NewCell('C', 1, term.Attributes{Fg: plum, Bg: teal, Attrs: term.AttrItalic}),
+			want:     term.NewCell('x', 1, term.Attributes{Fg: white, Bg: teal, Attrs: term.AttrBold}),
+		},
+		{
+			name:     "default background underneath",
+			existing: term.NewCell('C', 1, term.Attributes{Fg: plum}),
+			want:     term.NewCell('x', 1, term.Attributes{Fg: white, Attrs: term.AttrBold}),
+		},
+		{
+			name:     "wide cell underneath",
+			existing: term.NewCell('漢', 2, term.Attributes{Bg: teal}),
+			want:     term.NewCell('x', 1, term.Attributes{Fg: white, Bg: teal, Attrs: term.AttrBold}),
+		},
+		{
+			name: "blank cell underneath",
+			want: term.NewCell('x', 1, term.Attributes{Fg: white, Attrs: term.AttrBold}),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			writer := NewBufferWriter(context.Background(), 3, 3)
+			writer.SetCell(pos, tt.existing)
+			writer.SetCell(pos, keep)
+			assert.Equal(t, tt.want, writer.RawCells()[pos.Y][pos.X])
+		})
+	}
+
+	t.Run("union keeps its own background semantics", func(t *testing.T) {
+		writer := NewBufferWriter(context.Background(), 3, 3)
+		writer.SetCell(pos, term.NewCell('C', 1, term.Attributes{Bg: teal}))
+		writer.UnionAttributes(pos, term.Attributes{Fg: white, Attrs: term.AttrKeepBackground})
+		assert.Equal(t, term.NewCell('C', 1, term.Attributes{Fg: white, Bg: teal}), writer.RawCells()[pos.Y][pos.X])
+	})
+
+	for _, tt := range []struct {
+		name     string
+		existing term.AttrMask
+		written  term.Cell
+		want     term.AttrMask
+	}{
+		{
+			name:     "a blank cell keeps the background moved down",
+			existing: term.AttrVerticalRenderOffset,
+			written:  term.NewCell(' ', 1, term.Attributes{Attrs: term.AttrKeepBackground}),
+			want:     term.AttrVerticalRenderOffset,
+		},
+		{
+			name:     "an empty cell keeps the background moved up",
+			existing: term.AttrNegativeVerticalRenderOffset,
+			written:  term.NewCell(0, 1, term.Attributes{Attrs: term.AttrKeepBackground}),
+			want:     term.AttrNegativeVerticalRenderOffset,
+		},
+		{
+			name:     "a cell with text stays in its row",
+			existing: term.AttrVerticalRenderOffset,
+			written:  term.NewCell('x', 1, term.Attributes{Attrs: term.AttrKeepBackground}),
+		},
+		{
+			name:     "a blank cell moved its own way keeps its way",
+			existing: term.AttrVerticalRenderOffset,
+			written: term.NewCell(' ', 1, term.Attributes{
+				Attrs: term.AttrKeepBackground | term.AttrNegativeVerticalRenderOffset,
+			}),
+			want: term.AttrNegativeVerticalRenderOffset,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			writer := NewBufferWriter(context.Background(), 3, 3)
+			writer.SetCell(pos, term.NewCell('C', 1, term.Attributes{Bg: teal, Attrs: tt.existing}))
+			writer.SetCell(pos, tt.written)
+			got := writer.RawCells()[pos.Y][pos.X]
+			assert.Equal(t, teal, got.Bg)
+			assert.Equal(t, tt.want, got.Attrs)
+		})
+	}
+
+	t.Run("out of bounds", func(t *testing.T) {
+		writer := NewBufferWriter(context.Background(), 3, 3)
+		assert.NotPanics(t, func() { writer.SetCell(term.Coordinates{X: 3, Y: 3}, keep) })
+	})
+}
+
 func TestBufferWriterClear(t *testing.T) {
 	tests := []struct {
 		name string
@@ -323,6 +418,165 @@ func TestBufferWriterImagesCutToUncoveredCells(t *testing.T) {
 type cellsOnly struct{ *BufferWriter }
 
 func (cellsOnly) DrawImage(term.Image) bool { return false }
+
+func TestBufferWriterCellsKeepingTheBackgroundKeepPlacements(t *testing.T) {
+	const width, height = 12, 4
+	grid := image.Rect(0, 0, width, height)
+	placement := image.Rect(2, 0, 10, 3)
+	window := image.Rect(4, 1, 7, 3)
+	dot := term.NewCell('.', 1, term.Attributes{})
+	ex := term.NewCell('x', 1, term.Attributes{})
+	keep := term.NewCell(' ', 1, term.Attributes{Attrs: term.AttrKeepBackground})
+	place := func(w term.Writer, r image.Rectangle, layer term.ImageLayer) {
+		w.DrawImage(term.Image{
+			ID: term.NewImageID(), Pos: term.Coordinates{X: r.Min.X, Y: r.Min.Y},
+			Width: r.Dx(), Height: r.Dy(), Layer: layer,
+		})
+	}
+	type shown struct {
+		cells image.Rectangle
+		layer term.ImageLayer
+	}
+	around := func(layer term.ImageLayer) []shown {
+		return []shown{
+			{image.Rect(2, 0, 10, 1), layer},
+			{image.Rect(2, 1, 4, 3), layer},
+			{image.Rect(7, 1, 10, 3), layer},
+		}
+	}
+
+	tests := []struct {
+		name string
+		draw func(w term.Writer)
+		want []shown
+	}{
+		{
+			name: "a placement above the text goes under the kept cells' text",
+			draw: func(w term.Writer) {
+				fillRect(w, grid, dot)
+				place(w, placement, term.ImageLayerAboveText)
+				fillRect(w, window, keep)
+			},
+			want: append(around(term.ImageLayerAboveText), shown{window, term.ImageLayerBelowText}),
+		},
+		{
+			name: "a placement under the text keeps its layer",
+			draw: func(w term.Writer) {
+				fillRect(w, grid, dot)
+				place(w, placement, term.ImageLayerBelowText)
+				fillRect(w, window, keep)
+			},
+			want: []shown{{placement, term.ImageLayerBelowText}},
+		},
+		{
+			name: "a placement under the background keeps its layer",
+			draw: func(w term.Writer) {
+				fillRect(w, grid, dot)
+				place(w, placement, term.ImageLayerBelowBackground)
+				fillRect(w, window, keep)
+			},
+			want: []shown{{placement, term.ImageLayerBelowBackground}},
+		},
+		{
+			name: "a placement under the background drawn after one that goes under the text stays over it",
+			draw: func(w term.Writer) {
+				fillRect(w, grid, dot)
+				place(w, placement, term.ImageLayerAboveText)
+				place(w, image.Rect(4, 0, 7, 3), term.ImageLayerBelowBackground)
+				fillRect(w, window, keep)
+			},
+			want: append(around(term.ImageLayerAboveText),
+				shown{window, term.ImageLayerBelowText},
+				shown{image.Rect(4, 0, 7, 1), term.ImageLayerBelowBackground},
+				shown{window, term.ImageLayerBelowText}),
+		},
+		{
+			name: "a placement under the background drawn before one that goes under the text keeps its layer",
+			draw: func(w term.Writer) {
+				fillRect(w, grid, dot)
+				place(w, window, term.ImageLayerBelowBackground)
+				place(w, placement, term.ImageLayerAboveText)
+				fillRect(w, window, keep)
+			},
+			want: append([]shown{{window, term.ImageLayerBelowBackground}},
+				append(around(term.ImageLayerAboveText), shown{window, term.ImageLayerBelowText})...),
+		},
+		{
+			name: "a placement under the background drawn after the kept cells goes over the one under their text",
+			draw: func(w term.Writer) {
+				fillRect(w, grid, dot)
+				place(w, placement, term.ImageLayerAboveText)
+				fillRect(w, window, keep)
+				place(w, image.Rect(4, 0, 7, 3), term.ImageLayerBelowBackground)
+			},
+			want: append(around(term.ImageLayerAboveText),
+				shown{window, term.ImageLayerBelowText},
+				shown{image.Rect(4, 0, 7, 1), term.ImageLayerBelowBackground},
+				shown{window, term.ImageLayerBelowText}),
+		},
+		{
+			name: "a placement under the text drawn after one under the background the kept cells lifted goes over it",
+			draw: func(w term.Writer) {
+				fillRect(w, grid, dot)
+				place(w, placement, term.ImageLayerAboveText)
+				fillRect(w, window, keep)
+				place(w, image.Rect(4, 0, 7, 3), term.ImageLayerBelowBackground)
+				place(w, window, term.ImageLayerBelowText)
+			},
+			want: append(around(term.ImageLayerAboveText),
+				shown{window, term.ImageLayerBelowText},
+				shown{image.Rect(4, 0, 7, 1), term.ImageLayerBelowBackground},
+				shown{window, term.ImageLayerBelowText},
+				shown{window, term.ImageLayerBelowText}),
+		},
+		{
+			name: "a placement drawn after the kept cells stays above their text",
+			draw: func(w term.Writer) {
+				fillRect(w, grid, dot)
+				place(w, placement, term.ImageLayerAboveText)
+				fillRect(w, window, keep)
+				place(w, window, term.ImageLayerAboveText)
+			},
+			want: append(around(term.ImageLayerAboveText),
+				shown{window, term.ImageLayerBelowText}, shown{window, term.ImageLayerAboveText}),
+		},
+		{
+			name: "a cell written over the kept cells covers the placement",
+			draw: func(w term.Writer) {
+				fillRect(w, grid, dot)
+				place(w, placement, term.ImageLayerAboveText)
+				fillRect(w, window, keep)
+				fillRect(w, window, ex)
+			},
+			want: around(term.ImageLayerAboveText),
+		},
+		{
+			name: "kept cells over cells that cover the placement leave it covered",
+			draw: func(w term.Writer) {
+				fillRect(w, grid, dot)
+				place(w, placement, term.ImageLayerAboveText)
+				fillRect(w, window, ex)
+				fillRect(w, window, keep)
+			},
+			want: around(term.ImageLayerAboveText),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := NewBufferWriter(context.Background(), width, height)
+			tt.draw(w)
+			var got []shown
+			for _, img := range w.Images() {
+				got = append(got, shown{img.Visible(), img.Layer})
+			}
+			assert.Equal(t, tt.want, got)
+
+			plain := cellsOnly{NewBufferWriter(context.Background(), width, height)}
+			tt.draw(plain)
+			assert.Equal(t, plain.RawCells(), w.RawCells(), "cells read back as written")
+		})
+	}
+}
 
 func TestBufferWriterImagesMovedByPixels(t *testing.T) {
 	const cols, rows = 16, 10

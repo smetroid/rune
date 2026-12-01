@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -31,6 +32,25 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/iterator"
 	"github.com/unstablebuild/rune-go-sdk/term"
 )
+
+// CodeActionFilter selects which of the actions a server returns a
+// command keeps. Kind is sent as the request's Only filter and matched
+// as a prefix against each result; an empty Kind requests every kind,
+// which is how a caller exposes a "list everything" subcommand. Title,
+// when set, must also accept the action's title. It exists for servers
+// such as clangd that file every tweak under the same broad kind, so
+// only the title tells one apart from another.
+type CodeActionFilter struct {
+	Kind  semanticapi.CodeActionKind
+	Title func(title string) bool
+}
+
+func (f CodeActionFilter) matches(a semanticapi.CodeAction) bool {
+	if f.Kind != "" && !strings.HasPrefix(string(a.Kind), string(f.Kind)) {
+		return false
+	}
+	return f.Title == nil || f.Title(a.Title)
+}
 
 // CodeActionHandler creates a textapi.CommandHandler that requests
 // textDocument/codeAction of the given kind at the cursor or selection
@@ -54,8 +74,24 @@ func CodeActionHandler(
 	applyLoneAction bool,
 	noActionHint string,
 ) textapi.CommandHandler {
+	return FilteredCodeActionHandler(lsp, editor, notify, wm, sel,
+		CodeActionFilter{Kind: kind}, applyLoneAction, noActionHint)
+}
+
+// FilteredCodeActionHandler is CodeActionHandler with a full
+// CodeActionFilter, so a caller can narrow a broad kind down to the
+// actions whose title it recognizes.
+func FilteredCodeActionHandler(
+	lsp semanticapi.LSP, editor textapi.Editor,
+	notify browserapi.Notifications,
+	wm browserapi.WindowManager,
+	sel *SelectionTracker,
+	filter CodeActionFilter,
+	applyLoneAction bool,
+	noActionHint string,
+) textapi.CommandHandler {
 	return &codeActionCmd{lsp: lsp, editor: editor, notify: notify,
-		wm: wm, sel: sel, kind: kind, applyLoneAction: applyLoneAction,
+		wm: wm, sel: sel, filter: filter, applyLoneAction: applyLoneAction,
 		noActionHint: noActionHint}
 }
 
@@ -67,7 +103,7 @@ type codeActionCmd struct {
 	notify          browserapi.Notifications
 	wm              browserapi.WindowManager
 	sel             *SelectionTracker
-	kind            semanticapi.CodeActionKind
+	filter          CodeActionFilter
 	applyLoneAction bool
 	noActionHint    string
 }
@@ -94,8 +130,8 @@ func (h *codeActionCmd) HandleCommand(
 	// refactor.extract, ...), so a nil Only filter is how the user browses
 	// the full menu rather than pre-selecting a single kind.
 	var only []semanticapi.CodeActionKind
-	if h.kind != "" {
-		only = []semanticapi.CodeActionKind{h.kind}
+	if h.filter.Kind != "" {
+		only = []semanticapi.CodeActionKind{h.filter.Kind}
 	}
 	params := semanticapi.CodeActionParams{
 		TextDocument: TextDocID(cmd.URI),
@@ -119,7 +155,7 @@ func (h *codeActionCmd) HandleCommand(
 		if r.CodeAction == nil {
 			continue
 		}
-		if h.kind == "" || strings.HasPrefix(string(r.CodeAction.Kind), string(h.kind)) {
+		if h.filter.matches(*r.CodeAction) {
 			actions = append(actions, *r.CodeAction)
 		}
 	}
@@ -237,6 +273,64 @@ func (h *codeActionCmd) Complete(_ context.Context, _ string, _ []string) (
 	iterator.Iterator[string], error,
 ) {
 	return iterator.Empty[string](), nil
+}
+
+// diagnosticContextLSP gives a code-action request that wants quick
+// fixes the known diagnostics overlapping its range. Servers such as
+// LuaLS and tsgo build quick fixes only from the diagnostics a request
+// carries, and the code-action commands send none.
+type diagnosticContextLSP struct {
+	semanticapi.LSP
+	src DiagnosticsSource
+}
+
+func (l diagnosticContextLSP) CodeAction(
+	ctx context.Context, params semanticapi.CodeActionParams,
+) ([]semanticapi.CodeActionResult, error) {
+	if l.src != nil && len(params.Context.Diagnostics) == 0 && wantsQuickFixes(params.Context.Only) {
+		params.Context.Diagnostics = overlapping(
+			diagnosticsFor(l.src.Diagnostics(), params.TextDocument.URI), params.Range)
+	}
+	return l.LSP.CodeAction(ctx, params)
+}
+
+// diagnosticsFor looks uri up in all, whose keys are the URIs as each
+// server spelled them, so a key that differs only in encoding still
+// matches.
+func diagnosticsFor(all map[string][]semanticapi.Diagnostic, uri string) []semanticapi.Diagnostic {
+	if diags, ok := all[uri]; ok {
+		return diags
+	}
+	want, err := workspaceapi.ParseURI(uri)
+	if err != nil {
+		return nil
+	}
+	for k, diags := range all {
+		if got, err := workspaceapi.ParseURI(k); err == nil && got.Path() == want.Path() {
+			return diags
+		}
+	}
+	return nil
+}
+
+func wantsQuickFixes(only []semanticapi.CodeActionKind) bool {
+	return len(only) == 0 || slices.Contains(only, semanticapi.CodeActionKind("quickfix"))
+}
+
+// overlapping returns the diagnostics whose range touches rng; a
+// diagnostic ending exactly at a collapsed cursor counts.
+func overlapping(diags []semanticapi.Diagnostic, rng semanticapi.Range) []semanticapi.Diagnostic {
+	out := []semanticapi.Diagnostic{}
+	for _, d := range diags {
+		if !posLess(rng.End, d.Range.Start) && !posLess(d.Range.End, rng.Start) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func posLess(a, b semanticapi.Position) bool {
+	return a.Line < b.Line || (a.Line == b.Line && a.Character < b.Character)
 }
 
 // CodeActionPicker is the floating handler CodeActionHandler shows when

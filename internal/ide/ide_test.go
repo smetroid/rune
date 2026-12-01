@@ -79,7 +79,6 @@ import (
 	"unstable.build/rune/internal/localstorage"
 	"unstable.build/rune/internal/sounds"
 	"unstable.build/rune/internal/term/vte"
-	"unstable.build/rune/internal/term/vte/vtereservoir"
 	"unstable.build/rune/internal/text"
 	"unstable.build/rune/internal/text/texttest"
 	"unstable.build/rune/internal/workspace"
@@ -308,11 +307,11 @@ func TestIDEInitializationIntegration(t *testing.T) {
 		assert.NoError(t, i.closeResources())
 	})
 
-	t.Run("init shader factory receives attrs set via SetDefaultAttributes before Ready", func(t *testing.T) {
+	t.Run("init shader factory receives attrs set via SetThemeColors before Ready", func(t *testing.T) {
 		// Documents RUNE-203 contract: callers MUST invoke
-		// SetDefaultAttributes before Ready() so the init-shader
+		// SetThemeColors before Ready() so the init-shader
 		// factory observes the configured GUI theme background.
-		// Calling SetDefaultAttributes after Ready() leaves the
+		// Calling SetThemeColors after Ready() leaves the
 		// shader runner painting with the stale config defAttr.
 		configPath := makeConfigFile(t, logoConfig)
 
@@ -337,17 +336,17 @@ func TestIDEInitializationIntegration(t *testing.T) {
 			Fg: term.ColorWhite,
 			Bg: term.ColorBlack,
 		}
-		i.SetDefaultAttributes(wantAttr)
+		i.SetThemeColors(ThemeColors{Default: wantAttr})
 
 		_ = i.Ready()
 
 		assert.Equal(t, wantAttr, captured,
 			"init shader factory must observe attrs set via "+
-				"SetDefaultAttributes prior to Ready()")
+				"SetThemeColors prior to Ready()")
 		assert.NoError(t, i.closeResources())
 	})
 
-	t.Run("SetDefaultAttributes propagates default fg to home ex before Ready", func(t *testing.T) {
+	t.Run("SetThemeColors propagates the theme to home ex before Ready", func(t *testing.T) {
 		configFile, _ := makeTestFiles(t)
 
 		dataDir, err := os.MkdirTemp("", "")
@@ -363,17 +362,22 @@ func TestIDEInitializationIntegration(t *testing.T) {
 			WithLocker(new(sync.Mutex)))
 		require.NoError(t, err)
 
-		wantAttr := term.Attributes{
-			Fg: term.NewRGBColor(210, 180, 140),
-			Bg: term.ColorBlack,
+		want := ThemeColors{
+			Default: term.Attributes{
+				Fg: term.NewRGBColor(210, 180, 140),
+				Bg: term.ColorBlack,
+			},
+			FocusBackground: term.NewRGBColor(40, 40, 40),
 		}
-		i.SetDefaultAttributes(wantAttr)
+		i.SetThemeColors(want)
 
 		require.NotNil(t, i.workspaceHandler.empty)
-		assert.Equal(t, wantAttr, i.workspaceHandler.empty.defAttr,
-			"home ex must observe attrs set via SetDefaultAttributes")
-		assert.Equal(t, wantAttr, i.workspaceHandler.defAttr,
-			"workspace handler must cache the live default attrs for "+
+		assert.Equal(t, want.Default, i.workspaceHandler.empty.defAttr,
+			"home ex must observe attrs set via SetThemeColors")
+		assert.Equal(t, want.FocusBackground, i.workspaceHandler.empty.themeFocusBg,
+			"home ex must observe the focus background set via SetThemeColors")
+		assert.Equal(t, want, i.workspaceHandler.theme,
+			"workspace handler must cache the live theme colours for "+
 				"seeding future workspaces")
 		assert.NoError(t, i.closeResources())
 	})
@@ -878,7 +882,7 @@ command:
 
 	// Sanity: alias is wired through configuration.
 	wh := i.workspaceHandler
-	aliases := i.ideConfig.commandAliases()
+	aliases := i.ideConfig.commandAliases(wh.commandHistory)
 	wonAlias, ok := aliases["won"]
 	require.True(t, ok, "won alias must be registered from YAML config")
 	require.Len(t, wonAlias.Completers, 2,
@@ -2108,11 +2112,11 @@ command:
 			if err != nil {
 				return
 			}
-			vte, isVTE := content.(vtereservoir.VTE)
+			v, isVTE := content.(vte.View)
 			if !isVTE {
 				return
 			}
-			snap, err := vte.Snapshot()
+			snap, err := v.Snapshot()
 			if err != nil {
 				return
 			}
@@ -2213,7 +2217,7 @@ command:
 			if err != nil {
 				return
 			}
-			emulator, isVTE := content.(vtereservoir.VTE)
+			emulator, isVTE := content.(vte.View)
 			if !isVTE {
 				return
 			}
@@ -2321,7 +2325,7 @@ command:
 			if err != nil {
 				return
 			}
-			emulator, isVTE := content.(vtereservoir.VTE)
+			emulator, isVTE := content.(vte.View)
 			if !isVTE {
 				return
 			}
@@ -2394,8 +2398,6 @@ func TestE2EWorkspaceSymbolDBIndexing(t *testing.T) {
 	configPath := filepath.Join(dataDir, "rune.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte(`
 clipboard: memory
-workspace:
-  symboldb: true
 `), 0o666))
 
 	mu := new(sync.Mutex)
@@ -2420,9 +2422,8 @@ workspace:
 	wh := i.workspaceHandler.workspaces[i.workspaceHandler.focus]
 	mu.Unlock()
 	require.NotNil(t, wh)
-	sdb, ok := wh.symbolDBCloser.(*symboldb.Parser)
-	require.True(t, ok,
-		"workspace parser must be wrapped with the symbol database")
+	sdb := wh.symbolIndex
+	require.NotNil(t, sdb)
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -2459,45 +2460,6 @@ func mustResolve(
 	it, err := p.ResolveSymbol(ctx, name, nil)
 	require.NoError(t, err)
 	return it
-}
-
-func TestWorkspaceSymbolDBDisabledByDefault(t *testing.T) {
-	rawDir := t.TempDir()
-	dir, err := filepath.EvalSymlinks(rawDir)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(
-		filepath.Join(dir, "alpha.go"), []byte("package a\n"), 0o644))
-
-	dataDir := t.TempDir()
-	configPath := filepath.Join(dataDir, "rune.yaml")
-	require.NoError(t, os.WriteFile(configPath, []byte(`
-clipboard: memory
-`), 0o666))
-
-	mu := new(sync.Mutex)
-	scheduleNextTick, drainSchedule := newTestScheduler(t, mu)
-
-	i, err := New(dir, configPath, dataDir, pkgtrust.NewStore(), newTestStorage(t, dataDir),
-		WithLocker(mu),
-		WithScheduleNextTick(scheduleNextTick),
-		WithPublishEvent(func(term.Event) bool { return true }),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = i.Close() })
-
-	root := i.Ready()
-	mu.Lock()
-	root.Resize(80, 24)
-	mu.Unlock()
-	drainSchedule()
-	i.WaitWorkspaces()
-
-	mu.Lock()
-	wh := i.workspaceHandler.workspaces[i.workspaceHandler.focus]
-	mu.Unlock()
-	require.NotNil(t, wh)
-	assert.Nil(t, wh.symbolDBCloser,
-		"symbol database must not be built when workspace.symboldb is unset")
 }
 
 func TestWorkspaceSearchIndexing(t *testing.T) {
@@ -2548,13 +2510,13 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 			require.NotNil(t, wh)
 			_, homeIndexed := router.SearchService().Index(home)
 			assert.False(t, homeIndexed, "the home workspace is never indexed")
+			assert.False(t, wh.regexIndex.Status().Ready, "the regex index waits before it reads the index")
+			if idx, ok := wh.searchIndexCloser.(*llmsearch.Index); ok {
+				assert.False(t, idx.Status().Loaded, "the semantic index waits before it reads its storage")
+			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			require.NoError(t, wh.regexIndex.Wait(ctx))
-			assert.Equal(t, tt.regexIndexed, wh.regexIndex.Status().Ready)
-			_, err = os.Stat(codesearch.IndexFile(filepath.Join(dataDir, "codesearch"), wh.uri))
-			assert.Equal(t, tt.regexIndexed, err == nil, "the regex index persists only when regexp indexing is enabled")
 			regexIt, err := wh.regexIndex.RegexpSearch(ctx, searchapi.RegexpRequest{Pattern: `func Invoice\w+`})
 			require.NoError(t, err)
 			lines, err := sdkiterator.ToSlice(ctx, regexIt)
@@ -2562,6 +2524,10 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 			assert.Equal(t, []searchapi.RegexpResult{{
 				Path: "invoice.go", Line: 4, Text: "func InvoiceTotal() {}", Spans: [][2]int{{0, 17}},
 			}}, lines, "searchregex works with or without an index")
+			require.NoError(t, wh.regexIndex.Wait(ctx), "a search has the regex index read without waiting")
+			assert.Equal(t, tt.regexIndexed, wh.regexIndex.Status().Ready)
+			_, err = os.Stat(codesearch.IndexFile(filepath.Join(dataDir, "codesearch"), wh.uri))
+			assert.Equal(t, tt.regexIndexed, err == nil, "the regex index persists only when regexp indexing is enabled")
 
 			idx, ok := wh.searchIndexCloser.(*llmsearch.Index)
 			require.Equal(t, tt.semanticIndexed, ok)
@@ -2570,8 +2536,11 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 				return
 			}
 
-			require.NoError(t, idx.Wait(ctx))
-			it, _, err := router.SemanticSearch(ctx, wh.uri, searchapi.SemanticRequest{Query: "invoice sales tax"})
+			query := searchapi.SemanticRequest{Query: "invoice sales tax"}
+			_, _, err = router.SemanticSearch(ctx, wh.uri, query)
+			require.NoError(t, err)
+			require.NoError(t, idx.Wait(ctx), "a search has the semantic index read without waiting")
+			it, _, err := router.SemanticSearch(ctx, wh.uri, query)
 			require.NoError(t, err)
 			hits, err := sdkiterator.ToSlice(ctx, it)
 			require.NoError(t, err)
@@ -2587,6 +2556,84 @@ func TestWorkspaceSearchIndexing(t *testing.T) {
 			assert.False(t, open, "closing the workspace closes its index")
 			_, err = wh.regexIndex.RegexpSearch(ctx, searchapi.RegexpRequest{Pattern: "x"})
 			assert.Error(t, err, "closing the workspace closes its regex index")
+		})
+	}
+}
+
+func TestWorkspaceSymbolIndexing(t *testing.T) {
+	tests := []struct {
+		name    string
+		config  string
+		indexed bool
+	}{
+		{"enabled by default", "clipboard: memory\n", true},
+		{"disabled", "clipboard: memory\nsearch:\n  symbols_enabled: false\n", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "invoice.go"),
+				[]byte("package billing\n\nfunc InvoiceTotal() {}\n"), 0o644))
+			dataDir := t.TempDir()
+			stageTreeSitterGo(t, dataDir)
+			configPath := filepath.Join(dataDir, "rune.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(tt.config), 0o666))
+
+			mu := new(sync.Mutex)
+			scheduleNextTick, drainSchedule := newTestScheduler(t, mu)
+			i, err := New(dir, configPath, dataDir, pkgtrust.NewStore(), newTestStorage(t, dataDir),
+				WithLocker(mu),
+				WithScheduleNextTick(scheduleNextTick),
+				WithPublishEvent(func(term.Event) bool { return true }),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = i.Close() })
+			root := i.Ready()
+			mu.Lock()
+			root.Resize(80, 24)
+			mu.Unlock()
+			drainSchedule()
+			i.WaitWorkspaces()
+
+			mu.Lock()
+			wh := i.workspaceHandler.workspaces[i.workspaceHandler.focus]
+			storage := i.workspaceHandler.ideStorage
+			mu.Unlock()
+			require.NotNil(t, wh)
+			idx := wh.symbolIndex
+			require.NotNil(t, idx)
+			if tt.indexed {
+				assert.Never(t, func() bool { return idx.Status().Scanned }, time.Second, 10*time.Millisecond,
+					"the index waits before it scans the workspace")
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			require.NoError(t, idx.Wait(ctx))
+			st := idx.Status()
+			assert.True(t, st.Scanned)
+			assert.Equal(t, tt.indexed, st.Files == 1)
+			db := storageapi.WithPartition(storageapi.WithPartition(storage, symboldb.PartitionName), wh.uri.String())
+			var marker map[string]any
+			err = db.Get(ctx, "scan", &marker)
+			assert.Equal(t, tt.indexed, err == nil, "the symbol index persists only when enabled")
+
+			it, err := idx.Definitions(ctx, symboldb.DefinitionQuery{Kinds: []symboldb.Kind{symboldb.KindFunction}})
+			require.NoError(t, err)
+			defs, err := sdkiterator.ToSlice(ctx, it)
+			require.NoError(t, err)
+			assert.Equal(t, []symboldb.Definition{{
+				Path: "invoice.go", Line: 3, Col: 6, Kind: symboldb.KindFunction, Lang: "go", Name: "InvoiceTotal",
+			}}, defs, "definitions are listed with or without an index")
+
+			mu.Lock()
+			_, _, err = i.workspaceHandler.closeWorkspace()
+			mu.Unlock()
+			require.NoError(t, err)
+			i.workspaceHandler.waitClosing()
+			_, err = idx.Definitions(ctx, symboldb.DefinitionQuery{})
+			assert.Error(t, err, "closing the workspace closes its symbol index")
 		})
 	}
 }
@@ -3583,7 +3630,7 @@ tutorial(entry=run)
 	}{
 		{name: "split windows, explorer, console, lesson and workspace bar"},
 		{name: "the quit prompt over them", setup: func() {
-			i.workspaceHandler.openConfirmExitPrompt(e, false)
+			i.workspaceHandler.openConfirmExitPrompt(e, false, 0)
 		}},
 	}
 	for _, tc := range cases {
@@ -3958,6 +4005,16 @@ func TestIDEOpenDoesNotReadProtectedDirs(t *testing.T) {
 	}
 	i.workspaceHandler.mu.Unlock()
 	require.NotNil(t, cwd, "cwd workspace must be installed")
+
+	// Only an OS that guards a directory makes Rune keep out of it;
+	// elsewhere the walks workspace open starts read it like any other.
+	protected := vctrl.ProtectedDirMatcher(cwd)
+	for _, root := range forbidden {
+		if !protected.MatchRelPath(root, true) {
+			require.NoError(t, i.closeResources())
+			t.Skipf("%s is not protected on this platform", root)
+		}
+	}
 
 	// LoadGitignore is the workspace-open tree walk run by the FS
 	// monitor and task manager; drive it directly so the assertion is

@@ -37,6 +37,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/term"
 	"unstable.build/rune/internal/handler/locationpicker"
 	idelsp "unstable.build/rune/internal/ide/idelsp"
+	"unstable.build/rune/internal/ide/idelsp/goplstest"
 )
 
 // collectIter drains an iterator into a string slice.
@@ -73,7 +74,7 @@ func TestRouterCompleteSymbol(t *testing.T) {
 		cfg.Interrupter = term.NopInterrupter()
 		cfg.Parser = parser
 		router, err := AllHandler(
-			&mockLSP{}, &mockEditor{}, &mockWindowManager{},
+			&mockLSP{}, &mockEditor{}, &mockWindowManager{}, &mockPrompter{},
 			&mockResourceOpener{}, &mockNotifications{},
 			&mockFileSystem{}, parser, cfg,
 		)
@@ -116,14 +117,14 @@ func TestRouterNilResource(t *testing.T) {
 	cfg.Interrupter = term.NopInterrupter()
 	cfg.Parser = &mockParser{}
 	router, err := AllHandler(
-		&mockLSP{}, &mockEditor{}, &mockWindowManager{},
+		&mockLSP{}, &mockEditor{}, &mockWindowManager{}, &mockPrompter{},
 		&mockResourceOpener{}, &mockNotifications{},
 		&mockFileSystem{}, cfg.Parser, cfg,
 	)
 	require.NoError(t, err)
 
 	// Cursor-only commands should return an error when no file is open.
-	cursorOnly := []string{"format", "complete", "signature-help", "rename"}
+	cursorOnly := []string{"format", "complete", "signature-help", "rename", "list", "quickfix"}
 	for _, sub := range cursorOnly {
 		t.Run(sub+" no file", func(t *testing.T) {
 			cmd := textapi.Command{
@@ -164,6 +165,14 @@ func TestRouterNilResource(t *testing.T) {
 			require.NoError(t, err, "%s with symbol arg should proceed without error", sub)
 		})
 	}
+
+	t.Run("completion lists the code action subcommands", func(t *testing.T) {
+		iter, err := router.Complete(context.Background(), "lsp", []string{"q"})
+		require.NoError(t, err)
+		names := collectIter(t, iter)
+		assert.Contains(t, names, "list")
+		assert.Contains(t, names, "quickfix")
+	})
 }
 
 func TestRouterCompleteReferencedSymbolFallback(t *testing.T) {
@@ -201,7 +210,7 @@ func TestRouterCompleteReferencedSymbolFallback(t *testing.T) {
 				cfg.Interrupter = term.NopInterrupter()
 				cfg.Parser = parser
 				router, err := AllHandler(
-					lsp, &mockEditor{}, &mockWindowManager{},
+					lsp, &mockEditor{}, &mockWindowManager{}, &mockPrompter{},
 					&mockResourceOpener{}, &mockNotifications{},
 					&mockFileSystem{}, parser, cfg,
 				)
@@ -217,7 +226,7 @@ func TestRouterCompleteReferencedSymbolFallback(t *testing.T) {
 
 func TestE2ECommands(t *testing.T) {
 	t.Parallel()
-	goplsBin := findGopls(t)
+	goplsBin := goplstest.Find(t)
 	tmpDir := setupTestWorkspace(t, "../testdata")
 
 	rootURI, err := workspaceapi.ParseURI(
@@ -336,7 +345,7 @@ func TestE2ECommands(t *testing.T) {
 			return nil, nil
 		},
 	}
-	router, err := AllHandler(mgr, editor, wm, opener, notify, fs, cfg.Parser, cfg)
+	router, err := AllHandler(mgr, editor, wm, &mockPrompter{}, opener, notify, fs, cfg.Parser, cfg)
 	require.NoError(t, err)
 
 	makeCmd := func(name string, args []string, line, char int) textapi.Command {
@@ -574,7 +583,7 @@ func TestE2ECommands(t *testing.T) {
 
 func TestE2EDocumentSymbolNormalization(t *testing.T) {
 	t.Parallel()
-	goplsBin := findGopls(t)
+	goplsBin := goplstest.Find(t)
 	tmpDir := setupTestWorkspace(t, "../testdata")
 
 	rootURI, err := workspaceapi.ParseURI("file://" + tmpDir)
@@ -682,7 +691,7 @@ func collectRawDocSymbolNames(names *[]string, syms []semanticapi.DocumentSymbol
 
 func TestE2ECompleteNormalization(t *testing.T) {
 	t.Parallel()
-	goplsBin := findGopls(t)
+	goplsBin := goplstest.Find(t)
 	tmpDir := setupTestWorkspace(t, "../testdata")
 
 	rootURI, err := workspaceapi.ParseURI("file://" + tmpDir)
@@ -770,7 +779,7 @@ func TestE2ECompleteNormalization(t *testing.T) {
 
 func TestE2ESignatureHelpAutoTrigger(t *testing.T) {
 	t.Parallel()
-	goplsBin := findGopls(t)
+	goplsBin := goplstest.Find(t)
 	tmpDir := setupTestWorkspace(t, "../testdata")
 
 	rootURI, err := workspaceapi.ParseURI("file://" + tmpDir)
@@ -874,7 +883,7 @@ func TestE2ESignatureHelpAutoTrigger(t *testing.T) {
 	cfg.ScheduleNextTick = syncTick
 	cfg.SignatureHelp.TriggerCharacters = triggerChars
 
-	_, err = AllHandler(mgr, editor, wm, &mockResourceOpener{},
+	_, err = AllHandler(mgr, editor, wm, &mockPrompter{}, &mockResourceOpener{},
 		&mockNotifications{}, &mockFileSystem{
 			openFileFn: func(path string, flag int, mode os.FileMode) (workspaceapi.File, error) {
 				return os.OpenFile(path, flag, mode)

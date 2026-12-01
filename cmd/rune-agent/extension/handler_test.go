@@ -1509,7 +1509,7 @@ func TestE2ECtrlCDismissesFreeFormPrompt(t *testing.T) {
 				"hi",
 				blanks(), blanks(), blanks(), blanks(), blanks(), blanks(),
 				"   ┌───────────────────────────────┐    ",
-				"   │Ali▐                           │    ",
+				"   │▐                              │    ",
 				"   └───────────────────────────────┘    ",
 			),
 		},
@@ -1531,19 +1531,33 @@ func TestE2ECtrlCDismissesRequiresInputPrompt(t *testing.T) {
 	handlertest.RunHandlerSequence(t, h, frameWidth, frameHeight, []handlertest.SequenceTestCase{
 		{
 			// Enter selects "Other" which has RequiresInput=true,
-			// switching the dialogue handler into PromptInputMode.
-			InputSequence: "<enter>",
+			// switching the dialogue handler into PromptInputMode,
+			// where the answer is typed into the compose input.
+			InputSequence: "<enter>wip",
 			Expected: frame(
-				"▐ype your feedback and press Enter to   ",
-				blanks(), blanks(), blanks(), blanks(), blanks(), blanks(),
+				"Choice: Other (type below, Enter to     ",
+				"send, Ctrl-C to go back)                ",
+				blanks(), blanks(), blanks(), blanks(), blanks(),
+				"   ┌───────────────────────────────┐    ",
+				"   │wip▐                           │    ",
+				"   └───────────────────────────────┘    ",
+			),
+		},
+		{
+			// Ctrl-C in PromptInputMode goes back to the options.
+			InputSequence: "<c-c>",
+			Expected: frame(
+				"Choose                          [Choice]",
+				blanks(),
+				"> Other",
+				blanks(), blanks(), blanks(), blanks(),
 				"   ┌───────────────────────────────┐    ",
 				"   │                               │    ",
 				"   └───────────────────────────────┘    ",
 			),
 		},
 		{
-			// Ctrl-C in PromptInputMode must dismiss the whole
-			// prompt, not just exit text input.
+			// Ctrl-C on the options dismisses the prompt.
 			InputSequence: "<c-c>",
 			Expected: frame(
 				blanks(), blanks(), blanks(), blanks(), blanks(), blanks(), blanks(),
@@ -1551,6 +1565,54 @@ func TestE2ECtrlCDismissesRequiresInputPrompt(t *testing.T) {
 				"   │▐                              │    ",
 				"   └───────────────────────────────┘    ",
 			),
+		},
+	})
+}
+
+func TestE2ECtrlCGoesBackFromPlanFeedbackWithoutCancelingTheTurn(t *testing.T) {
+	h := newPromptHandler(t, promptHandlerOpts{
+		toolName: "exit_plan_mode",
+		toolArgs: mustJSON(t, map[string]any{"title": "Fix", "plan": "Fix it"}),
+	})
+	options := func(cursor string) string {
+		approve, feedback := "  Approve", "> Give feedback"
+		if cursor == "Approve" {
+			approve, feedback = "> Approve", "  Give feedback"
+		}
+		return frame(
+			"Plan ready for review             [Plan]",
+			blanks(),
+			approve,
+			"      Accept the plan and start implemen",
+			"      ting",
+			feedback,
+			"      Suggest changes to the plan",
+			"   ┌───────────────────────────────┐    ",
+			"   │                               │    ",
+			"   └───────────────────────────────┘    ",
+		)
+	}
+	handlertest.RunHandlerSequence(t, h, frameWidth, frameHeight, []handlertest.SequenceTestCase{
+		{InputSequence: "hi<enter>", Expected: options("Approve")},
+		{
+			InputSequence: "<down><enter>wip",
+			Expected: frame(
+				"hi",
+				"Fix it",
+				blanks(),
+				"Plan: Give feedback (type below, Enter",
+				"to send, Ctrl-C to go back)",
+				blanks(), blanks(),
+				"   ┌───────────────────────────────┐    ",
+				"   │wip▐                           │    ",
+				"   └───────────────────────────────┘    ",
+			),
+		},
+		{
+			// A cancelled turn would withdraw the prompt; going back
+			// leaves the turn waiting on it.
+			InputSequence: "<c-c>",
+			Expected:      options("Give feedback"),
 		},
 	})
 }
@@ -2266,12 +2328,17 @@ func TestE2ESkillRuns(t *testing.T) {
 			if !tt.unechoed {
 				assert.Contains(t, screen, tt.shown)
 			}
-			rows := runRows(screen)
-			if assert.Len(t, rows, len(tt.rows), "screen:\n%s", screen) {
-				for i, want := range tt.rows {
-					assert.True(t, strings.HasPrefix(rows[i], want), "row %d is %q, want %q", i, rows[i], want)
+			// A run started by a slash command saves its reply before its row
+			// is marked done.
+			require.EventuallyWithT(t, func(t *assert.CollectT) {
+				screen = c.screen()
+				rows := runRows(screen)
+				if assert.Len(t, rows, len(tt.rows), "screen:\n%s", screen) {
+					for i, want := range tt.rows {
+						assert.True(t, strings.HasPrefix(rows[i], want), "row %d is %q, want %q", i, rows[i], want)
+					}
 				}
-			}
+			}, 5*time.Second, 10*time.Millisecond)
 			assert.Greater(t, strings.LastIndex(screen, tt.reply), strings.Index(screen, tt.rows[0]),
 				"the reply follows the run:\n%s", screen)
 			if tt.research != "" {
@@ -2415,7 +2482,7 @@ func systemMessage(req llmapi.Request, text string) string {
 
 func TestE2EMaxTokensRejectedAboveModelCeiling(t *testing.T) {
 	model := llmapi.ModelEntry{
-		Provider: "anthropic", Name: "claude-sonnet-4-5", ContextWindow: 200_000,
+		Provider: "anthropic", Name: "claude-haiku-4-5", ContextWindow: 200_000,
 	}
 	h, ag := maxTokensE2EHandler(t, model)
 
@@ -2423,7 +2490,7 @@ func TestE2EMaxTokensRejectedAboveModelCeiling(t *testing.T) {
 		InputSequence: "/max_tokens<space>128000<enter>",
 		Expected: frame(
 			"/max_tokens 128000",
-			"! claude-sonnet-4-5 supports at most",
+			"! claude-haiku-4-5 supports at most",
 			"64000 max output tokens; 128000 is too",
 			"large",
 			blanks(), blanks(), blanks(),
@@ -3311,6 +3378,68 @@ func TestHandlerWebBrowser(t *testing.T) {
 			assert.Equal(t, dir, run.Dir)
 			assert.Contains(t, run.Env, "AGENT_BROWSER_SOCKET_DIR="+dir+"/sockets")
 			assert.Equal(t, []string{dir}, dirs.dirs)
+		})
+	}
+}
+
+func TestHandlerRuneGUI(t *testing.T) {
+	const host = "/opt/rune-dev/bin/rune"
+	uri := func(s string) workspaceapi.URI {
+		u, err := workspaceapi.ParseURI(s)
+		require.NoError(t, err)
+		return u
+	}
+	tests := []struct {
+		name string
+		cwd  workspaceapi.URI
+		// executable is the RUNE_EXECUTABLE Rune started the extension with.
+		executable string
+		// wantBinary reports that start runs a binary the agent names,
+		// through the workspace's executor.
+		wantBinary bool
+	}{
+		{name: "local workspace", cwd: dirURI("/workspace/project"), executable: host, wantBinary: true},
+		{name: "remote workspace", cwd: uri("ssh://dev@host/home/dev/project"), executable: host},
+		{name: "memory workspace", cwd: uri("memory:///scratch"), executable: host},
+		{name: "docs workspace", cwd: uri("docs:///"), executable: host},
+		{name: "not started by Rune", cwd: dirURI("/workspace/project")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("RUNE_EXECUTABLE", tt.executable)
+			exec := &lookupExec{}
+			h := &aiEditorHandler{ctx: context.Background(), executor: exec, cwd: tt.cwd,
+				userDataDir: t.TempDir()}
+
+			tool := h.runeGUI("chat-1")
+
+			assert.Empty(t, exec.lookups(), "rune is looked up on this machine, not the workspace")
+			if tt.executable == "" {
+				assert.Nil(t, tool)
+				return
+			}
+			require.NotNil(t, tool)
+			defer tool.Close()
+			result := tool.Execute(context.Background(), `{"command":["config","editor: {mode: vim}"]}`)
+			require.False(t, result.IsError, result.Content)
+			assert.FileExists(t, filepath.Join(h.userDataDir, "rune-gui", "rune-chat-1", "agent.yaml"),
+				"the instance's data lives in the user's data directory")
+
+			result = tool.Execute(context.Background(), `{"command":["start","--binary","/opt/bin/rune-dev"]}`)
+			cmds := exec.commands()
+			if !tt.wantBinary {
+				assert.True(t, result.IsError)
+				assert.Contains(t, result.Content, "--binary needs your workspace to be on this machine")
+				assert.Empty(t, cmds)
+				return
+			}
+			require.False(t, result.IsError, result.Content)
+			require.Len(t, cmds, 1)
+			assert.Equal(t, "/opt/bin/rune-dev", cmds[0].Path)
+			assert.Contains(t, cmds[0].Env, "RUNE_DATADIR="+filepath.Join(h.userDataDir, "rune-gui", "rune-chat-1"))
+			target, err := os.Readlink(filepath.Join(h.userDataDir, "rune-gui", "rune-chat-1", "hud"))
+			require.NoError(t, err)
+			assert.Equal(t, filepath.Join(h.userDataDir, "hud"), target, "the instance shares the user's HUD")
 		})
 	}
 }
@@ -4251,6 +4380,49 @@ func TestReloadStyleInputBoxColors(t *testing.T) {
 			assert.Equal(t, tt.wantInput, input, "a chat opened next: input")
 		})
 	}
+}
+
+func TestReloadStyleFocus(t *testing.T) {
+	const width, height = 32, 6
+	host := config.MapConfig(map[string]any{"extensions": map[string]any{
+		extensionID: map[string]any{"config": map[string]any{
+			"status_bar": map[string]any{"enabled": false},
+			"focus":      map[string]any{"input_background_color": "blue"},
+		}},
+	}})
+	// input draws h, in a window holding the focus or not, with "h" typed
+	// in its compose box and returns the background of its input.
+	input := func(t *testing.T, h tui.Handler, focused bool) term.Color {
+		t.Helper()
+		h.Resize(width, height)
+		w := term.NewStringWriter(width, height)
+		w.SetContext = term.ContextWithWindowFocus(context.Background(), focused)
+		h.Draw(w)
+		for _, c := range w.Cells() {
+			if c.Ch == 'h' {
+				return c.Bg
+			}
+		}
+		t.Fatal("the compose box is drawn")
+		return 0
+	}
+	h := &aiEditorHandler{n: stubNotifications{}, p: term.NopInterrupter()}
+	h.cfg = dialoguetui.DefaultComponentConfig()
+	_, c := openBareChat(t, h, "open")
+	c.content.Handle(term.Event{Type: term.EventKey, Ch: 'h'})
+	require.Equal(t, term.ColorDefault, input(t, c.content, true), "opened")
+
+	require.NoError(t, h.reloadStyle(context.Background(), host))
+	assert.Equal(t, term.ColorBlue, input(t, c.content, true), "the open chat in focus")
+	assert.Equal(t, term.ColorDefault, input(t, c.content, false), "the open chat out of focus")
+
+	nextMu := new(sync.Mutex)
+	next := dialoguetui.NewComponent(h.dialogueConfig(nextMu))
+	t.Cleanup(func() { assert.NoError(t, next.Close()) })
+	nextH, nextTx, _ := dialoguetui.Handler(context.Background(), nextMu, next, h.p)
+	defer close(nextTx)
+	nextH.Handle(term.Event{Type: term.EventKey, Ch: 'h'})
+	assert.Equal(t, term.ColorBlue, input(t, nextH, true), "a chat opened next in focus")
 }
 
 // awaitChat redraws h on every interrupt until it draws expected with

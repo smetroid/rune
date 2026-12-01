@@ -21,9 +21,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"testing"
@@ -33,6 +35,7 @@ import (
 	"github.com/unstablebuild/rune-go-sdk/api/semanticapi"
 	"github.com/unstablebuild/rune-go-sdk/api/workspaceapi"
 	"github.com/unstablebuild/rune-go-sdk/iterator"
+	"unstable.build/rune/internal/debug"
 	"unstable.build/rune/internal/ide/idelsp/jsonrpc2"
 	"unstable.build/rune/internal/workspace"
 )
@@ -64,13 +67,17 @@ type testCallback struct {
 	onProgress     func(semanticapi.ProgressParams)
 	onApplyEdit    func(semanticapi.ApplyWorkspaceEditParams)
 	onShowDocument func(semanticapi.ShowDocumentParams)
-	diagnostics    []semanticapi.PublishDiagnosticsParams
-	messages       []semanticapi.ShowMessageParams
-	logMessages    []semanticapi.LogMessageParams
-	progress       []semanticapi.ProgressParams
-	applyEdits     []semanticapi.ApplyWorkspaceEditParams
-	showDocuments  []semanticapi.ShowDocumentParams
-	onDiagnostics  func(semanticapi.PublishDiagnosticsParams)
+	// onShowMessageRequest picks the answer to a server's question;
+	// without it every question is dismissed.
+	onShowMessageRequest func(semanticapi.ShowMessageRequestParams) *semanticapi.MessageActionItem
+	diagnostics          []semanticapi.PublishDiagnosticsParams
+	messages             []semanticapi.ShowMessageParams
+	requests             []semanticapi.ShowMessageRequestParams
+	logMessages          []semanticapi.LogMessageParams
+	progress             []semanticapi.ProgressParams
+	applyEdits           []semanticapi.ApplyWorkspaceEditParams
+	showDocuments        []semanticapi.ShowDocumentParams
+	onDiagnostics        func(semanticapi.PublishDiagnosticsParams)
 
 	invalidateAllPendingCount int
 	diagnosticRefreshCount    int
@@ -162,9 +169,16 @@ func (c *testCallback) ShowDocument(
 }
 
 func (c *testCallback) ShowMessageRequest(
-	_ context.Context, _ semanticapi.ShowMessageRequestParams,
+	_ context.Context, params semanticapi.ShowMessageRequestParams,
 ) (*semanticapi.MessageActionItem, error) {
-	return nil, nil
+	c.mu.Lock()
+	c.requests = append(c.requests, params)
+	cb := c.onShowMessageRequest
+	c.mu.Unlock()
+	if cb == nil {
+		return nil, nil
+	}
+	return cb(params), nil
 }
 
 func (c *testCallback) WorkDoneProgressCreate(
@@ -250,6 +264,20 @@ func (c *testCallback) InvalidateAllPending() {
 
 func (c *testCallback) WaitFileProcessed(_ context.Context, _ string) error {
 	return nil
+}
+
+// PublishedDiagnostics returns the diagnostics of the latest publish
+// for uri, the way CallbackHandler keeps them.
+func (c *testCallback) PublishedDiagnostics(uri string) []semanticapi.Diagnostic {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var latest []semanticapi.Diagnostic
+	for _, p := range c.diagnostics {
+		if p.URI == uri {
+			latest = p.Diagnostics
+		}
+	}
+	return latest
 }
 
 // localScheme implements schemeapi.FileSystem and schemeapi.Executor
@@ -414,7 +442,8 @@ func makeURI(t *testing.T, uri string) workspaceapi.URI {
 // A peer answers initialize with initResult and every other request
 // with null, and exits on the exit notification or a signal.
 type fakeProcExecutor struct {
-	initResult json.RawMessage
+	initResult          json.RawMessage
+	resumeAfterShutdown <-chan struct{}
 
 	mu sync.Mutex
 	// startErr fails StartCommand, as when the program does not exist.
@@ -428,7 +457,7 @@ type fakeProcExecutor struct {
 }
 
 type fakeProc struct {
-	file    *os.File
+	conn    net.Conn
 	watcher chan error
 	once    sync.Once
 
@@ -471,13 +500,23 @@ func (e *fakeProcExecutor) StartCommand(
 	if !ok {
 		return 0, errors.New("fakeProcExecutor: stdout is not an *os.File")
 	}
+	// Transfer the socket to the fake process so it can drain queued messages
+	// after Rune closes its descriptor, and its own exit signals EOF.
+	conn, err := net.FileConn(f)
+	if err != nil {
+		return 0, fmt.Errorf("fakeProcExecutor: duplicate stdout socket: %w", err)
+	}
+	_ = f.Close()
 	e.nextPid++
-	p := &fakeProc{file: f}
+	p := &fakeProc{conn: conn}
 	if cmd.Watcher != nil {
 		p.watcher = cmd.Watcher.WatchProcess()
 	}
 	e.procs[e.nextPid] = p
-	go p.serve(e.initResult, e.dieOnInit)
+	initResult, dieOnInit, resumeAfterShutdown := e.initResult, e.dieOnInit, e.resumeAfterShutdown
+	go debug.CapturePanicReport(func() {
+		p.serve(initResult, dieOnInit, resumeAfterShutdown)
+	})
 	return e.nextPid, nil
 }
 
@@ -504,7 +543,7 @@ func (p *fakeProc) exit(err error) {
 		if p.watcher != nil {
 			p.watcher <- err
 		}
-		_ = p.file.Close()
+		_ = p.conn.Close()
 	})
 }
 
@@ -526,11 +565,13 @@ func (p *fakeProc) received() ([]string, []string) {
 	return append([]string(nil), p.methods...), append([]string(nil), p.opens...)
 }
 
-func (p *fakeProc) serve(initResult json.RawMessage, dieOnInit error) {
+func (p *fakeProc) serve(
+	initResult json.RawMessage, dieOnInit error, resumeAfterShutdown <-chan struct{},
+) {
 	ctx := context.Background()
 	framer := jsonrpc2.HeaderFramer()
-	reader := framer.Reader(p.file)
-	writer := framer.Writer(p.file)
+	reader := framer.Reader(p.conn)
+	writer := framer.Writer(p.conn)
 	for {
 		msg, err := reader.Read(ctx)
 		if err != nil {
@@ -553,13 +594,38 @@ func (p *fakeProc) serve(initResult json.RawMessage, dieOnInit error) {
 			continue
 		}
 		var result any
-		if req.Method == "initialize" {
+		var rerr error
+		switch req.Method {
+		case "initialize":
 			result = initResult
+		case "workspace/executeCommand":
+			result, rerr = executeCommandResult(initResult, req.Params)
 		}
-		resp, err := jsonrpc2.NewResponse(req.ID, result, nil)
+		resp, err := jsonrpc2.NewResponse(req.ID, result, rerr)
 		if err != nil {
 			return
 		}
 		_ = writer.Write(ctx, resp)
+		if req.Method == "shutdown" && resumeAfterShutdown != nil {
+			<-resumeAfterShutdown
+		}
 	}
+}
+
+// executeCommandResult answers workspace/executeCommand like a real
+// server: a command its initResult advertises succeeds and any other
+// command fails. A peer advertising no commands answers null.
+func executeCommandResult(initResult, params json.RawMessage) (any, error) {
+	var res semanticapi.InitializeResult
+	_ = json.Unmarshal(initResult, &res)
+	provider := res.Capabilities.ExecuteCommandProvider
+	if provider == nil {
+		return nil, nil
+	}
+	var p semanticapi.ExecuteCommandParams
+	_ = json.Unmarshal(params, &p)
+	if !slices.Contains(provider.Commands, p.Command) {
+		return nil, fmt.Errorf("command %q not found", p.Command)
+	}
+	return "done " + p.Command, nil
 }

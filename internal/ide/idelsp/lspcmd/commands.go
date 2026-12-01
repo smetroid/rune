@@ -90,8 +90,21 @@ func Manual() textapi.CommandManual {
 				Name:    "rename",
 				Summary: "Rename symbol at cursor",
 			},
+			{
+				Name:    "list",
+				Summary: "List every code action at the cursor or selection and apply the chosen one",
+			},
+			{
+				Name:    "quickfix",
+				Summary: "Apply a fix for the diagnostic at the cursor",
+			},
 		},
 	}
+}
+
+type commandLSP interface {
+	semanticapi.LSP
+	ReferenceLocations(context.Context, semanticapi.ReferenceParams) (locations []semanticapi.Location, fromDisk bool, err error)
 }
 
 // Config groups configuration for every subcommand registered by
@@ -144,8 +157,9 @@ func DefaultConfig() Config {
 // AllHandler creates the textapi.CommandHandler for the "lsp" command
 // by composing all individual subcommand handlers.
 func AllHandler(
-	lsp semanticapi.LSP, editor textapi.Editor,
-	wm browserapi.WindowManager, opener browserapi.ResourceOpener,
+	lsp commandLSP, editor textapi.Editor,
+	wm browserapi.WindowManager, prompter browserapi.Prompter,
+	opener browserapi.ResourceOpener,
 	notify browserapi.Notifications, fs workspaceapi.FileSystem,
 	parser syntaxapi.Parser, cfg Config,
 ) (textapi.CommandHandler, error) {
@@ -169,6 +183,13 @@ func AllHandler(
 	); err != nil {
 		return nil, err
 	}
+	sel := NewSelectionTracker()
+	if err := editor.SubscribeEvents(
+		[]textapi.EventType{textapi.EventTypeSelection, textapi.EventTypeCursor}, sel,
+	); err != nil {
+		return nil, err
+	}
+	actions := diagnosticContextLSP{LSP: lsp, src: cfg.DiagnosticsSource}
 	r.handlers = map[string]textapi.CommandHandler{
 		"format":   formatH,
 		"hover":    HoverHandler(lsp, wm, notify, fs, cfg.RootURI, cfg.ScheduleNextTick, cfg.Parser, cfg.Hover),
@@ -200,7 +221,11 @@ func AllHandler(
 		),
 		"signature-help": SignatureHelpHandler(lsp, editor, wm,
 			cfg.ScheduleNextTick, cfg.SignatureHelp, wsLog),
-		"rename": RenameHandler(lsp, editor, wm, opener, wsLog),
+		"rename": RenameHandler(lsp, editor, prompter, opener, wsLog),
+		"list": CodeActionHandler(actions, editor, notify, wm, sel,
+			"", false, "No code actions available at the cursor"),
+		"quickfix": CodeActionHandler(actions, editor, notify, wm, sel,
+			"quickfix", false, "No quick fix available. Place the cursor on a diagnostic to see its fixes"),
 	}
 	return r, nil
 }
